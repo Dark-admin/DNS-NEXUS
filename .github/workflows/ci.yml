@@ -30,6 +30,17 @@ jobs:
           grep -q "AdGuard Home.*Unbound.*Tailscale" /tmp/banner-adguard.txt
           grep -q "nexo-dns v4.5" /tmp/banner-adguard.txt
           test "$(bash nexo-dns.sh --version)" = "nexo-dns 4.5"
+      - name: Abrir el panel instalado con sudo en un terminal
+        run: |
+          expected_version=$(bash nexo-dns.sh --version)
+          sudo bash nexo-dns.sh install-menu
+          cd /tmp
+          test "$(sudo menu --version)" = "$expected_version"
+          test "$(sudo menú --version)" = "$expected_version"
+          for entry in menu menú; do
+            output=$(printf '0\n' | timeout 10s script -q -e -c "sudo $entry" /dev/null)
+            grep -q 'Hasta luego' <<<"$output"
+          done
 
   python:
     name: Python ${{ matrix.python-version }}

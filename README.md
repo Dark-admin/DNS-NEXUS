@@ -81,7 +81,22 @@ restaura el filtro anterior y conserva la protección para un nuevo intento.
 Si ya existe un YAML de AdGuard sin credenciales válidas, Nexo no lo
 sobrescribe: detiene esa instancia incompleta e indica qué archivo revisar.
 
-Después, para todo lo demás:
+Después de instalarlo, abre el panel desde cualquier carpeta:
+
+```bash
+sudo menú
+# Alternativa sin tilde
+sudo menu
+```
+
+El instalador guarda una copia ejecutable en `/usr/local/bin/menu` y crea
+`/usr/local/bin/menú`. Si ya tenías Nexo DNS instalado, ejecuta
+`sudo bash nexo-dns.sh install-menu` desde la copia nueva para crear o
+actualizar los accesos sin reinstalar el DNS. Si alguna de esas rutas ya
+pertenece a otro programa, Nexo avisa y conserva el programa existente.
+Si otro acceso tiene prioridad en tu `PATH`, usa `sudo /usr/local/bin/menu`.
+El ZIP oficial de v4.5 publicado antes de este cambio carece de estos accesos.
+También puedes abrir una copia del script directamente:
 
 ```bash
 sudo bash nexo-dns.sh
@@ -110,6 +125,8 @@ carpeta. Cada comprobación debe terminar bien antes de reemplazar el script.
 ```
 
 Después del reemplazo, `sudo bash nexo-dns.sh audit` comprueba el estado.
+Si usas `sudo menú`, ejecuta `sudo bash nexo-dns.sh install-menu` para
+actualizar también el comando instalado.
 `sudo bash nexo-dns.sh firewall` muestra los puertos y redes que se protegerán
 y solicita confirmación antes de actualizar el firewall.
 Revisa las redes de confianza antes de aplicar: un cliente de otra subred
@@ -273,6 +290,8 @@ Sin abrir el panel, útiles para cron o scripts:
 | Orden | Qué hace |
 |---|---|
 | `sudo bash nexo-dns.sh install` | Instalación completa |
+| `sudo menú` / `sudo menu` | Abre el panel instalado |
+| `sudo bash nexo-dns.sh install-menu` | Crea o actualiza el acceso al panel |
 | `sudo bash nexo-dns.sh status` | Estado de servicios, caché y recursos |
 | `sudo bash nexo-dns.sh health` | Chequeo con consultas reales |
 | `bash nexo-dns.sh bench --json` | Medición DNS por capa y fase |

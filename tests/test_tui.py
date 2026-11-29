@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import unittest
 
 
@@ -89,6 +90,58 @@ printf '%s|%s|%s\n' "$BOXW" "$MENU_COLS" "$LAYOUT"
             re.search(r"^[^#\n]*\bcurl\b[^\n]*\|\s*(?:ba)?sh\b", source, re.M),
             "Descarga el instalador a un temporal, valídalo y luego ejecútalo",
         )
+
+    def test_menu_shortcuts_work_without_the_extracted_script(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ, TEST_BIN=directory)
+            result = subprocess.run(
+                ["bash", "-c", r'''
+set -e
+source <(sed '/^COMMAND=/,$d' nexo-dns.sh)
+cp nexo-dns.sh "$TEST_BIN/original.sh"
+install_menu_shortcuts "$TEST_BIN" "$TEST_BIN/original.sh"
+install_menu_shortcuts "$TEST_BIN" "$TEST_BIN/original.sh"
+rm "$TEST_BIN/original.sh"
+cd /
+"$TEST_BIN/menu" --version
+"$TEST_BIN/menú" --version
+'''], cwd=ROOT, env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            expected_version = subprocess.check_output(
+                ["bash", str(SCRIPT), "--version"], cwd=ROOT, text=True,
+            ).strip()
+            self.assertEqual(2, result.stdout.splitlines().count(expected_version))
+            self.assertEqual("menu", os.readlink(Path(directory) / "menú"))
+
+    def test_menu_installation_preserves_an_unrelated_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ, TEST_BIN=directory)
+            existing = Path(directory) / "menú"
+            existing.write_text("otro programa\n", encoding="utf-8")
+            result = subprocess.run(
+                ["bash", "-c", r'''
+source <(sed '/^COMMAND=/,$d' nexo-dns.sh)
+install_menu_shortcuts "$TEST_BIN" nexo-dns.sh
+'''], cwd=ROOT, env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(0, result.returncode, result.stdout)
+            self.assertIn("Ya existe un comando ajeno a Nexo DNS", result.stdout)
+            self.assertEqual("otro programa\n", existing.read_text(encoding="utf-8"))
+            self.assertFalse((Path(directory) / "menu").exists())
+
+    def test_menu_installation_leaves_no_partial_copy_if_alias_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ, TEST_BIN=directory)
+            result = subprocess.run(
+                ["bash", "-c", r'''
+source <(sed '/^COMMAND=/,$d' nexo-dns.sh)
+ln() { return 1; }
+install_menu_shortcuts "$TEST_BIN" nexo-dns.sh
+'''], cwd=ROOT, env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(0, result.returncode, result.stdout)
+            self.assertEqual([], list(Path(directory).iterdir()))
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Gestionado por Nexo DNS como comando de menú.
 #
 #  nexo-dns.sh — Instalador y panel de DNS privado
 #  Pi-hole o AdGuard Home + Unbound + Tailscale
@@ -7,8 +8,10 @@
 #  Compatible: Raspberry Pi OS · Debian 11+ · Ubuntu 20.04+ · VPS
 #
 #  Uso:
-#     sudo bash nexo-dns.sh              → panel
+#     sudo menú (o sudo menu)            → panel instalado
+#     sudo bash nexo-dns.sh               → panel desde esta copia
 #     sudo bash nexo-dns.sh install      → instalación completa
+#     sudo bash nexo-dns.sh install-menu → instalar o actualizar solo el acceso
 #     sudo bash nexo-dns.sh status       → estado
 #     sudo bash nexo-dns.sh health       → chequeo con pruebas reales
 #     sudo bash nexo-dns.sh audit        → auditoría de seguridad sin cambios
@@ -1995,6 +1998,53 @@ EOF
 }
 
 # ══════════════════════════════════════════════════════════ INSTALACIÓN ════════
+install_menu_shortcuts() {
+  local directory="${1:-/usr/local/bin}" source="${2:-${BASH_SOURCE[0]}}"
+  local target="$directory/menu" alias_path="$directory/menú" staged alias_created=0
+  if [[ ! -f "$source" ]]; then
+    err "Para instalar el menú, ejecuta nexo-dns.sh desde un archivo local"
+    return 1
+  fi
+  if [[ -e "$target" || -L "$target" ]]; then
+    if [[ ! -f "$target" || -L "$target" || $(stat -c '%u' -- "$target") != "$EUID" ]] ||
+       [[ $(sed -n '2p' "$target") != '# Gestionado por Nexo DNS como comando de menú.' ]]; then
+      err "Ya existe un comando ajeno a Nexo DNS en $target"
+      return 1
+    fi
+  fi
+  if [[ -e "$alias_path" || -L "$alias_path" ]]; then
+    if [[ ! -L "$alias_path" || $(stat -c '%u' -- "$alias_path") != "$EUID" ||
+          $(readlink -- "$alias_path") != menu ]]; then
+      err "Ya existe un comando ajeno a Nexo DNS en $alias_path"
+      return 1
+    fi
+  fi
+  [[ -d "$directory" ]] || install -d -- "$directory" || return 1
+  staged=$(mktemp "$directory/.nexo-menu.XXXXXXXX") || return 1
+  if ! install -m 0755 -- "$source" "$staged" || ! bash -n "$staged"; then
+    rm -f -- "$staged"
+    return 1
+  fi
+  if [[ ! -L "$alias_path" ]]; then
+    if ! ln -sT -- menu "$alias_path"; then
+      rm -f -- "$staged"
+      return 1
+    fi
+    alias_created=1
+  fi
+  if ! mv -fT -- "$staged" "$target"; then
+    rm -f -- "$staged"
+    if (( alias_created )); then rm -f -- "$alias_path"; fi
+    return 1
+  fi
+  if [[ "$directory" == /usr/local/bin ]] &&
+     { [[ $(type -P menu) != "$target" ]] || [[ $(type -P menú) != "$alias_path" ]]; }; then
+    warn "Abre el panel con sudo /usr/local/bin/menu si otro comando tiene prioridad"
+  else
+    ok "Panel disponible con sudo menú o sudo menu"
+  fi
+}
+
 do_install() {
   clear_screen; splash
   step "Instalación del DNS privado"
@@ -2038,6 +2088,7 @@ do_install() {
   if (( result != 0 )); then pause; return "$result"; fi
   load_conf
   apply_sysctl_dns
+  install_menu_shortcuts || warn "Puedes abrir el panel con sudo bash $0"
 
   if (( IS_VPS )); then
     step "Cerrar el DNS a internet"
@@ -3927,20 +3978,24 @@ panel() {
 COMMAND="${1:-panel}"
 case "$COMMAND" in
   -v|--version) echo "nexo-dns $NEXO_VERSION"; exit 0 ;;
-  -h|--help)    sed -n '2,28p' "$0"; exit 0 ;;
+  -h|--help)    sed -n '2,31p' "$0"; exit 0 ;;
   banner)       load_banner_engine || exit 1; splash; exit 0 ;;
   bench)        load_conf; shift; bench_dns "$@"; exit $? ;;
   optimize)     parse_optimize_args "${@:2}" || exit $? ;;
-  install|status|health|audit|security|firewall|engine|panel) ;;
-  *) err "Orden desconocida: $COMMAND"; sed -n '2,28p' "$0"; exit 1 ;;
+  install|install-menu|status|health|audit|security|firewall|engine|panel) ;;
+  *) err "Orden desconocida: $COMMAND"; sed -n '2,31p' "$0"; exit 1 ;;
 esac
 
 require_root "$COMMAND"
 case "$COMMAND" in
   # `engine` para y arranca servicios y reescribe la config: toma el bloqueo
   # igual que los demás, para que no se cruce con una instalación en curso.
-  install|optimize|firewall|engine|panel) acquire_lock ;;
+  install|install-menu|optimize|firewall|engine|panel) acquire_lock ;;
 esac
+if [[ "$COMMAND" == install-menu ]]; then
+  install_menu_shortcuts
+  exit $?
+fi
 detect_os
 detect_platform
 load_conf
