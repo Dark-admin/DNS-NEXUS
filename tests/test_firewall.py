@@ -1,6 +1,7 @@
 """Regresiones de puertos, confianza y comprobaciones DNS; sin tocar /etc."""
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -75,7 +76,9 @@ echo "$FW_V4|$FW_V6"
         result = self.shell('''
 ENGINE=adguard; AGH_YAML=README.md; AGH_READY=1
 agh_get() {
-  case "$2" in enabled) echo true ;; port_https) echo 443 ;;
+  case "$2" in
+    port) echo 53 ;; address) echo '"0.0.0.0:80"' ;;
+    enabled) echo true ;; port_https) echo 443 ;;
     port_dns_over_tls) echo 853 ;; port_dns_over_quic) echo 784 ;;
     port_dnscrypt) echo 5443 ;; esac
 }
@@ -85,12 +88,70 @@ echo "$FW_TCP|$FW_UDP"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "53,80,443,853,5335,5443,8080|53,784,5335,5443")
 
+    def test_adguard_quoted_panel_port_is_covered(self):
+        """AdGuard escribe http.address entre comillas; el puerto debe cubrirse."""
+        result = self.shell('''
+ENGINE=adguard; AGH_READY=1
+AGH_YAML=$(mktemp)
+trap 'rm -f -- "$AGH_YAML"' EXIT
+printf 'http:\\n  address: "0.0.0.0:3000"\\ndns:\\n  port: 53\\n  serve_http3: false\\ntls:\\n  enabled: false\\n' > "$AGH_YAML"
+engine_fw_ports || exit 1
+echo "$FW_TCP|$FW_UDP"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "53,80,3000,5335,8080|53,5335")
+
+    def test_adguard_address_variants_normalise_to_port(self):
+        for value in ("3000", ":3000", "0.0.0.0:3000", '"0.0.0.0:3000"',
+                      "'[::]:3000'", '"  3000  "'):
+            result = self.shell(
+                'agh_get() {{ printf "%s" "$FAKE"; }}; FAKE={}; agh_port http address'.format(
+                    shlex.quote(value)))
+            self.assertEqual(result.returncode, 0, "{} → {}".format(value, result.stderr))
+            self.assertEqual(result.stdout.strip(), "3000", value)
+
+    def test_adguard_unreadable_panel_port_covers_fallbacks(self):
+        """Sin http.address legible no se omiten puertos: se cubren los habituales."""
+        result = self.shell('''
+ENGINE=adguard; AGH_YAML=README.md; AGH_READY=1
+agh_get() { case "$2" in enabled) echo false ;; serve_http3) echo false ;; esac; }
+engine_fw_ports || exit 1
+echo "$FW_TCP|$FW_UDP"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("53,80,3000,5335,8080,8443|53,5335", result.stdout)
+        self.assertIn("se cubren 80, 3000, 8080 y 8443", result.stdout)
+
+    def test_adguard_missing_web_port_keeps_previous_value(self):
+        """Compatibilidad: no romper la activación si el YAML no deja leer el panel."""
+        result = self.shell('''
+ENGINE=adguard; AGH_YAML=README.md; WEB_PORT=8081
+agh_get() { return 0; }
+dns_read_engine_web_port || exit 1
+echo "$WEB_PORT"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "8081")
+
+    def test_engine_switch_prepares_the_target_engine_ports(self):
+        result = self.shell('''
+txn_fw=1
+ENGINE=pihole
+AGH_YAML=README.md
+seen=""
+engine_fw_ports() { seen="$ENGINE"; FW_TCP="3000"; FW_UDP=""; return 0; }
+install_firewall_quiet() { printf '%s|%s|%s\\n' "$seen" "$FW_PENDING_TCP" "$FW_PENDING_UDP"; }
+dns_prepare_engine_firewall adguard
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "adguard|3000|")
+
     def test_adguard_http3_adds_the_configured_https_port_to_udp(self):
         result = self.shell('''
 ENGINE=adguard; AGH_READY=1
 AGH_YAML=$(mktemp)
 trap 'rm -f -- "$AGH_YAML"' EXIT
-printf 'dns:\\n  serve_http3: true # DoH3\\ntls:\\n  enabled: true # TLS\\n  port_https: 8443 # custom\\n' > "$AGH_YAML"
+printf 'http:\\n  address: "0.0.0.0:80"\\ndns:\\n  port: 53\\n  serve_http3: true # DoH3\\ntls:\\n  enabled: true # TLS\\n  port_https: 8443 # custom\\n' > "$AGH_YAML"
 engine_fw_ports || exit 1
 echo "$FW_TCP|$FW_UDP"
 ''')

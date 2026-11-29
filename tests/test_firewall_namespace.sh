@@ -159,10 +159,10 @@ nft add table inet runtime_only
 ENGINE=adguard
 AGH_YAML="$task_dir/AdGuardHome.yaml"
 AGH_READY=1
-printf 'dns:\n  serve_http3: true # DoH3\ntls:\n  enabled: true # TLS\n  port_https: 443\n' > "$AGH_YAML"
+printf 'http:\n  address: "0.0.0.0:3000"\ndns:\n  port: 53\n  serve_http3: true # DoH3\ntls:\n  enabled: true # TLS\n  port_https: 443\n' > "$AGH_YAML"
 install_firewall_quiet
-nsenter -t "$client_pid" -n python3 tests/firewall_probe.py client 192.168.1.49 open http3
-nsenter -t "$client_pid" -n python3 tests/firewall_probe.py client 198.51.100.2 blocked http3
+nsenter -t "$client_pid" -n python3 tests/firewall_probe.py client 192.168.1.49 open http3 panel
+nsenter -t "$client_pid" -n python3 tests/firewall_probe.py client 198.51.100.2 blocked http3 panel
 ENGINE=pihole
 install_firewall_quiet
 [[ $(nft list table inet nexo_dns | grep -c 'tcp dport') == 1 ]]

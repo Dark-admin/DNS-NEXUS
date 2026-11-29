@@ -991,6 +991,46 @@ agh_get() {   # $1 bloque · $2 clave
     }
   ' "$AGH_YAML"
 }
+
+# AdGuard escribe los escalares de texto entre comillas («0.0.0.0:3000») y
+# `agh_set` también. Leerlas sin normalizar deja el valor con la comilla final,
+# que no es un puerto: el lector lo descarta en silencio y el firewall deja de
+# cubrir el panel. Se quita una sola capa de comillas, nunca más.
+agh_scalar() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  if (( ${#value} >= 2 )); then
+    case "$value" in
+      \"*\") value="${value:1:${#value}-2}" ;;
+      \'*\') value="${value:1:${#value}-2}" ;;
+    esac
+    # Se recorta también por dentro: para un puerto, «"  3000  "» es 3000.
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+  fi
+  printf '%s' "$value"
+}
+
+# Puerto efectivo de una clave de AdGuard: acepta 3000, «:3000»,
+# «0.0.0.0:3000» y «[::]:3000», con o sin comillas. Falla si no es un puerto
+# válido para que quien llama decida entre detenerse o usar un respaldo.
+agh_port() {   # $1 bloque · $2 clave
+  local raw port
+  raw=$(agh_get "$1" "$2") || return 1
+  raw=$(agh_scalar "$raw")
+  if [[ "$raw" == *"]"* ]]; then
+    port=${raw##*]}
+  elif [[ "$raw" == *:* ]]; then
+    port=${raw##*:}
+  else
+    port=$raw
+  fi
+  port=${port#:}
+  valid_port "$port" || return 1
+  printf '%s' "$((10#$port))"
+}
+
 agh_block_list() {   # igual que agh_get pero para claves lista, una por línea
   [[ -f "$AGH_YAML" ]] || return 1
   awk -v blk="$1" -v key="$2" '
@@ -1099,9 +1139,10 @@ load_conf() {
   # configuración y las dos docenas de sitios que ya lo usan.
   if [[ "$ENGINE" == adguard ]] && (( AGH_PRESENT )); then
     local ap aw
-    ap=$(agh_get dns port);  [[ "$ap" =~ ^[0-9]+$ ]] && PIHOLE_PORT="$ap"
-    # http.address es "0.0.0.0:3000": el puerto va tras los dos puntos.
-    aw=$(agh_get http address | grep -oE '[0-9]+$'); [[ "$aw" =~ ^[0-9]+$ ]] && WEB_PORT="$aw"
+    ap=$(agh_port dns port) && PIHOLE_PORT="$ap"
+    # http.address es "0.0.0.0:3000": el puerto va tras los dos puntos, y la
+    # comilla final se descarta en agh_port.
+    aw=$(agh_port http address) && WEB_PORT="$aw"
   elif [[ $PH_MAJOR -ge 6 ]]; then
     local q w
     q=$(ph_get dns.port);        [[ "$q" =~ ^[0-9]+$ ]] && PIHOLE_PORT="$q"
@@ -1798,13 +1839,18 @@ dns_finish_firewall() {
 
 dns_prepare_engine_firewall() {
   (( txn_fw )) || return 0
-  local target="$1" ENGINE="$ENGINE" FW_PENDING_TCP FW_PENDING_UDP
-  engine_fw_ports || return 1
-  FW_PENDING_TCP="$FW_TCP"; FW_PENDING_UDP="$FW_UDP"
+  local target="$1" ENGINE="$ENGINE" FW_PENDING_TCP="" FW_PENDING_UDP=""
   if [[ "$target" == adguard && ! -f "$AGH_YAML" ]]; then
-    FW_PENDING_TCP="$FW_PENDING_TCP,3000,80,443,8080,8443"
+    # Asistente todavía sin configurar: no existe http.address que leer. Se
+    # cubren el 3000 y los puertos habituales hasta que termine.
+    FW_PENDING_TCP="3000,80,443,8080,8443"
   else
+    # Los puertos deben calcularse con el motor DESTINO. Con el anterior, un
+    # cambio Pi-hole → AdGuard preparaba el firewall del que se va y dejaba el
+    # panel del nuevo sin cubrir hasta el paso final.
     ENGINE="$target"
+    engine_fw_ports || return 1
+    FW_PENDING_TCP="$FW_TCP"; FW_PENDING_UDP="$FW_UDP"
   fi
   txn_fw_changed=1
   install_firewall_quiet prepare
@@ -1827,17 +1873,18 @@ dns_prepare_resolved() {
 dns_read_engine_web_port() {
   local address
   if [[ "$ENGINE" == adguard ]]; then
-    address=$(agh_get http address) || return 1
-    address=${address//\"/}; address=${address//\'/}
-    address=${address##*:}
-  else
-    address=$(ph_get webserver.port) || return 1
-    address=${address%%,*}
-    address=${address##*:}
-    address=${address//\"/}
-    address=${address#+}
-    address=${address%%[^0-9]*}
+    # Sin http.address legible se conserva WEB_PORT, como antes: el firewall
+    # cubre los puertos habituales y una activación ya aplicada no se rompe.
+    address=$(agh_port http address) || return 0
+    WEB_PORT="$address"
+    return 0
   fi
+  address=$(ph_get webserver.port) || return 1
+  address=${address%%,*}
+  address=${address##*:}
+  address=${address//\"/}
+  address=${address#+}
+  address=${address%%[^0-9]*}
   if valid_port "$address"; then WEB_PORT="$((10#$address))"; fi
 }
 
@@ -2295,7 +2342,7 @@ dns_change_web_port() {
   dns_touch_engine
   if [[ "$ENGINE" == adguard ]]; then
     cur=$(agh_get http address) || return 1
-    cur=${cur//\"/}; cur=${cur//\'/}
+    cur=$(agh_scalar "$cur")
     if [[ "$cur" != *:* ]] || ! valid_port "${cur##*:}"; then
       err "No se pudo leer la dirección HTTP de AdGuard"
       return 1
@@ -3422,10 +3469,19 @@ engine_fw_ports() {
     return 1
   fi
   local agh_dns agh_web
-  agh_dns=$(agh_get dns port)
-  agh_web=$(agh_get http address); agh_web=${agh_web##*:}
-  valid_port "$agh_dns" && FW_UDP="$FW_UDP, $agh_dns" && FW_TCP="$FW_TCP, $agh_dns"
-  valid_port "$agh_web" && FW_TCP="$FW_TCP, $agh_web"
+  if agh_dns=$(agh_port dns port); then
+    FW_UDP="$FW_UDP, $agh_dns"; FW_TCP="$FW_TCP, $agh_dns"
+  fi
+  if agh_web=$(agh_port http address); then
+    FW_TCP="$FW_TCP, $agh_web"
+  else
+    # Un AdGuard configurado siempre escribe http.address. Si falta o no se
+    # entiende, WEB_PORT puede ser el valor viejo: se avisa y se cubren los
+    # puertos de panel habituales en vez de aplicar reglas incompletas. No se
+    # aborta: abortar dejaría el firewall entero sin aplicar y todo abierto.
+    warn "No se pudo leer el puerto del panel de AdGuard; se cubren 80, 3000, 8080 y 8443"
+    FW_TCP="$FW_TCP, 80, 3000, 8080, 8443"
+  fi
 
   local tcp="" udp="" https dot q dc p tls_enabled http3
   (( AGH_READY )) || tcp="3000"
