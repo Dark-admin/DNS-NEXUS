@@ -51,6 +51,102 @@ echo "$FW_V4|$FW_V6"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "192.168.1.0/24|fe80::/10")
 
+    def test_trust_drift_detects_a_stale_subnet_and_the_uncovered_one(self):
+        result = self.shell('''
+nft() { printf 'table inet nexo_dns {\\n\\tchain input {\\n\\t\\tip saddr { 192.168.1.0/24 } accept\\n\\t}\\n}\\n'; }
+ip() { printf '192.168.0.0/24 dev eth0 proto kernel scope link src 192.168.0.10\\n'; }
+LISTEN_IP=192.168.0.10
+out=$(fw_trust_drift); rc=$?
+printf '%s|%s\\n' "$rc" "$out"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rc, msg = result.stdout.strip().split("|", 1)
+        self.assertEqual(rc, "1")
+        self.assertIn("192.168.1.0/24", msg)
+        self.assertIn("192.168.0.0/24", msg)
+
+    def test_trust_drift_is_clean_when_rules_match_the_lan(self):
+        result = self.shell('''
+nft() { printf 'table inet nexo_dns {\\n\\tchain input {\\n\\t\\tip saddr { 192.168.0.0/24 } accept\\n\\t}\\n}\\n'; }
+ip() { printf '192.168.0.0/24 dev eth0 proto kernel scope link src 192.168.0.10\\n'; }
+LISTEN_IP=192.168.0.10
+out=$(fw_trust_drift); printf '%s|%s\\n' "$?" "$out"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "0|")
+
+    def test_trust_drift_respects_explicit_routed_networks(self):
+        result = self.shell('''
+FW_TRUST_CONF=$(mktemp)
+trap 'rm -f -- "$FW_TRUST_CONF"' EXIT
+printf 'IPV4=192.168.1.0/24, 10.9.0.0/16\\n' > "$FW_TRUST_CONF"
+nft() { printf 'table inet nexo_dns {\\n\\tchain input {\\n\\t\\tip saddr { 192.168.1.0/24, 10.9.0.0/16 } accept\\n\\t}\\n}\\n'; }
+ip() { printf '192.168.1.0/24 dev eth0 proto kernel scope link src 192.168.1.10\\n'; }
+LISTEN_IP=192.168.1.10
+out=$(fw_trust_drift); printf '%s|%s\\n' "$?" "$out"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "0|")
+
+    def test_trust_drift_detects_missing_lan_when_rules_are_empty(self):
+        result = self.shell('''
+nft() { printf 'table inet nexo_dns {\\n\\tchain input {\\n\\t\\tiifname "lo" accept\\n\\t\\ttcp dport { 53, 80 } drop\\n\\t}\\n}\\n'; }
+ip() { printf '192.168.1.0/24 dev eth0 proto kernel scope link src 192.168.1.10\\n'; }
+LISTEN_IP=192.168.1.10
+out=$(fw_trust_drift); rc=$?
+printf '%s|%s\\n' "$rc" "$out"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rc, message = result.stdout.strip().split("|", 1)
+        self.assertEqual(rc, "1")
+        self.assertIn("192.168.1.0/24", message)
+
+    def test_trust_drift_parses_single_element_without_braces(self):
+        """nft quita las llaves cuando el conjunto tiene un solo elemento."""
+        result = self.shell('''
+nft() { printf 'table inet nexo_dns {\\n\\tchain input {\\n\\t\\tip saddr 192.168.1.0/24 accept\\n\\t}\\n}\\n'; }
+fw_rules_v4
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "192.168.1.0/24")
+
+    def test_trust_drift_parses_multiline_nft_sets(self):
+        result = self.shell('''
+nft() { printf 'table inet nexo_dns {\\n\\tchain input {\\n\\t\\tip saddr { 192.168.0.0/24,\\n\\t\\t    10.9.0.0/16 } accept\\n\\t}\\n}\\n'; }
+ip() { printf '192.168.0.0/24 dev eth0 proto kernel scope link src 192.168.0.10\\n10.9.0.0/16 dev eth1 proto kernel scope link src 10.9.1.5\\n'; }
+LISTEN_IP=192.168.0.10
+fw_rules_v4 | paste -sd, -
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "192.168.0.0/24,10.9.0.0/16")
+
+    def test_trust_drift_without_a_firewall_table_is_unknown(self):
+        result = self.shell('nft() { return 1; }; fw_trust_drift; echo "rc=$?"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "rc=2")
+
+    def test_trust_drift_without_readable_routes_is_unknown(self):
+        result = self.shell('''
+FW_TRUST_CONF=/nonexistent/nexo-test
+nft() { printf 'table inet nexo_dns {\\n\\tchain input {\\n\\t\\tiifname "lo" accept\\n\\t}\\n}\\n'; }
+ip() { return 1; }
+LISTEN_IP=192.168.1.10
+fw_trust_drift
+echo "rc=$?"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "rc=2")
+
+    def test_status_shows_the_reapply_hint_when_trust_drifted(self):
+        result = self.shell('''
+fw_active() { return 0; }
+fw_trust_drift() { printf '%s' "las reglas confían en 192.168.1.0/24, que ya no está conectada"; return 1; }
+show_fw_trust_status
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("192.168.1.0/24", result.stdout)
+        self.assertIn("sudo bash nexo-dns.sh firewall", result.stdout)
+
     def test_trust_file_cannot_execute_shell(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "trusted"

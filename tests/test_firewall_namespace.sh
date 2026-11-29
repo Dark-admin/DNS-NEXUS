@@ -151,6 +151,11 @@ apply_native() {
 apply_native Reload
 apply_native Stop
 apply_native Start
+# El diagnóstico de subred debe leer la tabla real aplicada, no el fichero.
+[[ "$(fw_rules_v4 | paste -sd, -)" == "192.168.1.0/24" ]] || {
+  echo "fw_rules_v4 no leyó la confianza aplicada: '$(fw_rules_v4 | paste -sd, -)'"
+  exit 1
+}
 nsenter -t "$client_pid" -n python3 tests/firewall_probe.py client 198.51.100.2 blocked
 # Esta tabla existe solo en ejecución, fuera de la configuración de nftables.
 nft add table inet runtime_only

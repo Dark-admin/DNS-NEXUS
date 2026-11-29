@@ -3031,6 +3031,7 @@ show_status() {
   echo "    ${EC}${EN}${NC} :$PIHOLE_PORT → ${r1:-${RED}sin respuesta${NC}}"
   echo "    ${PHD}Bloqueo${NC}       → ${bl:-(vacío)}"
   show_root_zone_status
+  show_fw_trust_status
   if need unbound-control; then
     local st q h
     st=$(unbound-control stats_noreset 2>/dev/null)
@@ -3370,6 +3371,15 @@ security_audit() {
     ok "Tabla de firewall propia cargada"
     if systemctl is-enabled --quiet nexo-dns-firewall.service; then ok "Carga al arrancar habilitada"
     else warn "El firewall no está habilitado al arrancar"; warnings=$((warnings+1)); fi
+    local drift_fw rc_fw
+    drift_fw=$(fw_trust_drift); rc_fw=$?
+    case "$rc_fw" in
+      0) ok "Redes de confianza coinciden con las conectadas" ;;
+      1) warn "Confianza desactualizada: $drift_fw"
+         warn "Reaplica el firewall: sudo bash nexo-dns.sh firewall"
+         warnings=$((warnings+1)) ;;
+      *) info "No se pudo comparar la confianza del firewall con las redes conectadas" ;;
+    esac
     warn "Presencia de tabla no demuestra cobertura: revisa HTTPS y prueba desde otra red"
     warnings=$((warnings+1))
   else err "No hay firewall propio de DNS cargado"; failures=$((failures+1)); fi
@@ -3555,6 +3565,94 @@ fw_trusted_networks() {
     prefix=${net##*/}
     (( 10#$prefix >= 1 && 10#$prefix <= 128 )) || return 1
   done
+}
+
+# ── Deriva de confianza ───────────────────────────────────────────────────────
+# El firewall guarda los CIDR de la LAN en sus reglas. Si cambia el router o la
+# subred, esas reglas siguen permitiendo la red vieja: el DNS deja de responder
+# a los clientes y nada lo dice. Estas funciones comparan lo aplicado con lo
+# conectado ahora. Solo leen: no modifican reglas ni servicios.
+
+# Redes IPv4 conectadas con su dirección de origen, una por línea: «red<TAB>ip».
+fw_connected_v4() {
+  local routes
+  routes=$(ip -4 route show scope link 2>/dev/null) || return 1
+  awk '
+    $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ && $2 == "dev" && $3 != "tailscale0" {
+      net = $1; src = ""
+      for (i = 4; i <= NF; i++) if ($i == "src") src = $(i + 1)
+      print net "\t" src
+    }' <<<"$routes"
+}
+
+# Red conectada que contiene la IP de escucha: la LAN principal de la casa.
+fw_primary_v4() {
+  local rows="$1" net src
+  while IFS=$'\t' read -r net src; do
+    [[ "$src" == "$LISTEN_IP" ]] && { printf '%s' "$net"; return 0; }
+  done <<<"$rows"
+  return 1
+}
+
+# Redes IPv4 que las reglas aplicadas dejan pasar. Necesita leer nft.
+# nft imprime `ip saddr 10.0.0.0/8 accept` si hay un solo elemento y
+# `ip saddr { ... }` si hay varios, a veces partido en varias líneas.
+fw_rules_v4() {
+  local table
+  table=$(nft list table inet nexo_dns 2>/dev/null) || return 1
+  awk '
+    /ip saddr/ { inside = 1 }
+    inside {
+      line = $0
+      sub(/.*ip saddr[[:space:]]*/, "", line)
+      sub(/[[:space:]]*accept.*/, "", line)
+      gsub(/[{}]/, " ", line)
+      n = split(line, parts, /[ ,]+/)
+      for (i = 1; i <= n; i++)
+        if (parts[i] ~ /^[0-9.]+[\/][0-9]+$/) print parts[i]
+      if ($0 ~ /accept/) inside = 0
+    }' <<<"$table"
+}
+
+# 0 = sin deriva · 1 = deriva (imprime el motivo) · 2 = no se pudo comprobar.
+fw_trust_drift() {
+  local rules connected_rows connected explicit="" net primary stale="" missing=""
+  rules=$(fw_rules_v4) || return 2
+  connected_rows=$(fw_connected_v4) || return 2
+  connected=$(cut -f1 <<<"$connected_rows")
+  if [[ -f "$FW_TRUST_CONF" ]]; then
+    explicit=$(
+      fw_trusted_networks >/dev/null || exit 1
+      for net in ${FW_V4//,/ }; do printf '%s\n' "$net"; done
+    ) || return 2
+  fi
+  primary=$(fw_primary_v4 "$connected_rows") || primary=""
+  while read -r net; do
+    [[ -n "$net" ]] || continue
+    if ! grep -Fxq -- "$net" <<<"$connected" &&
+       ! grep -Fxq -- "$net" <<<"$explicit"; then
+      stale="${stale:+$stale, }$net"
+    fi
+  done <<<"$rules"
+  if [[ -n "$primary" ]] && ! grep -Fxq -- "$primary" <<<"$rules"; then missing="$primary"; fi
+  [[ -n "$stale$missing" ]] || return 0
+  local msg=""
+  [[ -z "$stale" ]] || msg="las reglas confían en $stale, que ya no está conectada"
+  [[ -z "$missing" ]] || msg="${msg:+$msg; }la red actual $missing no está cubierta"
+  printf '%s' "$msg"
+  return 1
+}
+
+show_fw_trust_status() {
+  fw_active || return 0
+  local drift rc
+  drift=$(fw_trust_drift); rc=$?
+  case "$rc" in
+    0)  echo "    ${GRN}${DOT}${NC} Firewall : redes de confianza al día" ;;
+    1)  echo "    ${YEL}!${NC} Firewall : $drift"
+        echo "      ${DIM}Reaplica: sudo bash nexo-dns.sh firewall${NC}" ;;
+    *)  echo "    ${DIM}${DOT} Firewall : no se pudo comparar la confianza${NC}" ;;
+  esac
 }
 
 dns_healthy() {
