@@ -1,5 +1,21 @@
 # Cambios
 
+## 4.6
+
+- Instala accesos seguros `sudo menu` y `sudo menú` sin reemplazar programas
+  ajenos y permite actualizar esos accesos sin reinstalar el DNS.
+- Sirve una copia local de la zona raíz durante la recursión, conserva una
+  ruta de respaldo por referrals y muestra su estado en los diagnósticos.
+- Endurece los cambios a AdGuard: limita el asistente inicial a loopback,
+  valida sus listas, conserva el firewall al revertir y protege el puerto real
+  del panel antes de cambiar de motor.
+- Amplía `bench` con microsegundos, recuentos EDE de respuestas caducadas y un
+  corpus que incluye CRLF, SVCB y HTTPS.
+- Las instalaciones nuevas usan referrals estándar; las existentes conservan
+  su preferencia de zona raíz local.
+- `audit` detecta si las redes de confianza del firewall dejaron de cubrir las
+  rutas activas y distingue una lectura fallida de una configuración vacía.
+
 ## 4.5
 
 - El cambio de motor, los cambios de puerto y las restauraciones comprueban
