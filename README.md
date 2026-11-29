@@ -448,7 +448,13 @@ separado para evitar que una caliente a la otra.
 
 En laboratorio, `sudo bash nexo-dns.sh optimize --referral standard` deja que
 Unbound use el comportamiento estándar de referrals, con DNSSEC activo.
-`--referral extra` recupera el endurecimiento adicional de 4.4. `--min-ttl 0`
+`--referral extra` recupera el endurecimiento adicional de 4.4, que el manual
+de Unbound marca como experimental. Medido en una Pi 3B con DNSSEC, 40 dominios
+fríos y `extended-statistics`: `extra` envió 1.727 consultas salientes frente a
+275 del estándar (6,3×) y subió la mediana de 171 a 214 ms, sin mejora de
+latencia. Por eso **el perfil estándar es el valor por defecto de una
+instalación nueva**; una configuración que ya diga `yes` lo conserva salvo que
+pidas `--referral standard`. `--min-ttl 0`
 respeta los TTL cortos del autoritativo; `--min-ttl 120` restaura el suelo de
 4.4. Son controles para comparar perfiles, con un cambio por ensayo. Comprueba
 los errores, la frescura y p95 antes de aplicar el perfil a la red. [Manual de Unbound](https://unbound.docs.nlnetlabs.nl/en/latest/manpages/unbound.conf.html#unbound-conf-harden-referral-path)

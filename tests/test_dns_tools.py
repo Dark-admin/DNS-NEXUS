@@ -239,6 +239,38 @@ parse_optimize_args --referral standard --min-ttl 0 && write_unbound_conf
         self.assertIn('harden-dnssec-stripped: yes', content)
         self.assertIn('module-config: "validator iterator"', content)
 
+    def test_unbound_default_referral_is_standard(self):
+        """Sin opción ni valor previo, el perfil nuevo es estándar."""
+        with tempfile.TemporaryDirectory() as folder:
+            conf = Path(folder, 'unbound.conf')
+            result = self.shell(r'''
+UNBOUND_CONF=$TEST_UNBOUND; MODEL=fixture; OS_NAME=fixture
+detect_hw() { RAM_MB=900 CORES=4 THREADS=2 MSG=32m RRSET=64m KEYC=8m NEG=2m SLABS=2; }
+find_root_hints() { :; }
+prune_unsupported() { :; }
+parse_optimize_args && write_unbound_conf
+''', TEST_UNBOUND=str(conf))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            content = conf.read_text(encoding='utf-8')
+        self.assertIn('harden-referral-path: no', content)
+        self.assertIn('module-config: "validator iterator"', content)
+
+    def test_unbound_keeps_a_previous_extra_referral_choice(self):
+        """Una instalación existente con extra no cambia sola al reoptimizar."""
+        with tempfile.TemporaryDirectory() as folder:
+            conf = Path(folder, 'unbound.conf')
+            conf.write_text('server:\n  harden-referral-path: yes\n', encoding='ascii')
+            result = self.shell(r'''
+UNBOUND_CONF=$TEST_UNBOUND; MODEL=fixture; OS_NAME=fixture
+detect_hw() { RAM_MB=900 CORES=4 THREADS=2 MSG=32m RRSET=64m KEYC=8m NEG=2m SLABS=2; }
+find_root_hints() { :; }
+prune_unsupported() { :; }
+parse_optimize_args && write_unbound_conf
+''', TEST_UNBOUND=str(conf))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            content = conf.read_text(encoding='utf-8')
+        self.assertIn('harden-referral-path: yes', content)
+
     def test_unbound_defaults_raise_min_ttl_and_cut_expired_wait(self):
         with tempfile.TemporaryDirectory() as folder:
             conf = Path(folder, 'unbound.conf')
