@@ -1479,7 +1479,7 @@ configure_pihole() {
 
 agh_validate_config() {
   "$AGH_BIN" --check-config --no-check-update --no-permcheck \
-    --config "$AGH_YAML" --work-dir "$AGH_DIR" >/dev/null 2>&1 || {
+    --config "${1:-$AGH_YAML}" --work-dir "${2:-$AGH_DIR}" >/dev/null 2>&1 || {
     err "AdGuard Home rechazó el YAML"
     return 1
   }
@@ -1626,7 +1626,7 @@ dns_transaction() (
   fi
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  trap 'rc=$?; trap "" INT TERM; (( rc == 0 )) || dns_rollback; exit "$rc"' EXIT
+  trap 'rc=$?; trap "" INT TERM; if (( rc != 0 )); then dns_rollback || :; fi; exit "$rc"' EXIT
   "$action" "$@"
   exit "$?"
 )
@@ -1672,6 +1672,10 @@ dns_rollback() {
       systemctl stop "$svc" || failed=1
     fi
   done
+  if (( failed )); then
+    err "Reversión incompleta: no se detuvieron todos los servicios. Se mantienen las reglas actuales. Copia en $txn_dir"
+    return 1
+  fi
   for path in "$UNBOUND_CONF" "$PIHOLE_TOML" "$AGH_YAML"; do
     [[ -v txn_files[$path] ]] || continue
     if [[ "$path" == "$AGH_YAML" && -f "$txn_dir/after-wizard.yaml" ]]; then
@@ -1692,11 +1696,6 @@ dns_rollback() {
     if [[ -L "$txn_dir/resolv-link" ]]; then
       cp -aT -- "$txn_dir/resolv-link" "$resolver_conf" || failed=1
     fi
-    systemctl restart systemd-resolved || failed=1
-  fi
-  if (( txn_fw_changed )) && ! fw_restore_snapshot "$txn_dir/firewall"; then
-    failed=1; firewall_ok=0
-    err "El filtro se queda detenido hasta recuperar las reglas de protección"
   fi
   if (( txn_agh_setup )); then
     if (( ! txn_agh_fresh && txn_active[$AGH_SVC] )); then
@@ -1705,6 +1704,18 @@ dns_rollback() {
     else
       agh_prepare_setup || failed=1
     fi
+  fi
+  if (( failed )); then
+    err "Reversión incompleta: no se restauró toda la configuración. Se mantienen las reglas actuales. Copia en $txn_dir"
+    return 1
+  fi
+  if (( txn_resolved )) && ! systemctl restart systemd-resolved; then
+    err "Reversión incompleta: no arrancó systemd-resolved. Se mantienen las reglas actuales. Copia en $txn_dir"
+    return 1
+  fi
+  if (( txn_fw_changed )) && ! fw_restore_snapshot "$txn_dir/firewall"; then
+    failed=1; firewall_ok=0
+    err "El filtro se queda detenido hasta recuperar las reglas de protección"
   fi
   for svc in unbound pihole-FTL "$AGH_SVC"; do
     [[ -v txn_services[$svc] ]] || continue
@@ -2690,38 +2701,108 @@ LISTAS_RECOMENDADAS=(
 
 # Añade una lista al bloque `filters:` del YAML de AdGuard. El id solo tiene
 # que ser único; AdGuard usa el epoch para lo mismo.
-agh_add_filter() {   # $1 url · $2 nombre
-  local url="$1" name="$2" id tmp
-  grep -qF "url: $url" "$AGH_YAML" 2>/dev/null && return 2
-  id=$(( $(date +%s) + RANDOM % 1000 ))
-  tmp=$(mktemp) || return 1
+agh_add_filter() {   # $1 copia del YAML · $2 url · $3 nombre
+  local file="$1" url="$2" name="$3" id tmp rc
+  id=$(date +%s) || return 1
+  while grep -Eq "^[[:space:]]+id:[[:space:]]*$id([[:space:]]*(#.*)?)$" "$file"; do
+    id=$(( id + 1 ))
+  done
+  tmp=$(mktemp "$file.XXXXXX") || return 1
+  cp -p -- "$file" "$tmp" || { rm -f -- "$tmp"; return 1; }
   awk -v url="$url" -v name="$name" -v id="$id" '
-    function emit() {
-      print "  - enabled: true"; print "    url: " url
-      print "    name: " name;   print "    id: " id
+    function quote(value, q) {
+      q=sprintf("%c", 39)
+      gsub(q, q q, value)
+      return q value q
     }
-    BEGIN { inblk=0; done=0 }
+    function emit() {
+      print indent "- enabled: true"; print indent "  url: " quote(url)
+      print indent "  name: " quote(name); print indent "  id: " id
+    }
     {
       if ($0 ~ /^[A-Za-z_][A-Za-z0-9_]*:/) {
-        if (inblk && !done) { emit(); done=1 }
+        if (inblk) emit()
+        inblk=0
         if ($0 ~ /^filters:/) {
-          inblk=1
-          # "filters: []" con una entrada colgando debajo sería YAML inválido.
-          if ($0 ~ /^filters:[ ]*\[\][ ]*$/) { print "filters:"; next }
-        } else inblk=0
-        print; next
+          if (found || $0 !~ /^filters:[[:space:]]*(\[\][[:space:]]*)?(#.*)?$/) {
+            invalid=1; exit
+          }
+          found=1; inblk=1
+          sub(/\[\][[:space:]]*/, "")
+        }
+      } else if (inblk) {
+        if ($0 ~ /^ *-[[:space:]]/) indent=substr($0, 1, index($0, "-")-1)
+        if ($0 ~ /^[[:space:]]*url:[[:space:]]*/) {
+          value=$0
+          sub(/^[[:space:]]*url:[[:space:]]*/, "", value)
+          sub(/[[:space:]]+#.*$/, "", value)
+          sub(/[[:space:]]+$/, "", value)
+          if (value == url || value == quote(url) || value == "\"" url "\"") {
+            duplicate=1; exit
+          }
+        }
       }
       print
     }
-    END { if (inblk && !done) emit() }
-  ' "$AGH_YAML" > "$tmp"
-  [[ -s "$tmp" ]] || { rm -f "$tmp"; return 1; }
-  cat "$tmp" > "$AGH_YAML"; rm -f "$tmp"
+    END {
+      if (invalid) exit 1
+      if (duplicate) exit 2
+      if (!found) print "filters:"
+      if (inblk || !found) emit()
+    }
+  ' "$file" > "$tmp"
+  rc=$?
+  if (( rc == 0 )) && mv -fT -- "$tmp" "$file"; then return 0; fi
+  rm -f -- "$tmp"
+  if (( rc == 2 )); then return 2; fi
+  return 1
+}
+
+dns_add_adguard_lists() {
+  local target staged snapshot validation_dir entry url name result
+  local -a added_names=()
+  staged="$txn_dir/adguard-lists.yaml"
+  dns_touch_service "$AGH_SVC"
+  systemctl stop "$AGH_SVC" || return 1
+  target=$(realpath -e -- "$AGH_YAML") || return 1
+  # AdGuard puede escribir ajustes al detenerse. Conserva esa versión.
+  snapshot="$txn_dir/${AGH_YAML##*/}"
+  cp -p -- "$target" "$snapshot" && cp -p -- "$snapshot" "$staged" || return 1
+  for entry in "${LISTAS_RECOMENDADAS[@]}"; do
+    url="${entry%%|*}"; name="${entry##*|}"
+    result=0
+    agh_add_filter "$staged" "$url" "$name" || result=$?
+    case "$result" in
+      0) added_names+=("$name") ;;
+      2) info "Ya estaba: $name" ;;
+      *) err "No se pudo añadir: $name"; return 1 ;;
+    esac
+  done
+  if (( ${#added_names[@]} )); then
+    # El validador puede migrar el YAML y tocar archivos de su directorio.
+    validation_dir="$txn_dir/validate-adguard"
+    mkdir -- "$validation_dir" &&
+      cp -p -- "$staged" "$validation_dir/AdGuardHome.yaml" &&
+      agh_validate_config "$validation_dir/AdGuardHome.yaml" "$validation_dir" || return 1
+    dns_touch_service "$AGH_SVC" "$AGH_YAML"
+    fw_replace_file "$staged" "$target" || return 1
+  fi
+  if (( txn_active[$AGH_SVC] )); then
+    systemctl start "$AGH_SVC" || return 1
+    sleep 3
+    dns_verify_engine "$PIHOLE_PORT" || return 1
+  fi
+  if (( ${#added_names[@]} )); then
+    for name in "${added_names[@]}"; do ok "$name"; done
+    ok "${#added_names[@]} lista(s) añadidas"
+  else
+    info "No había ninguna nueva que añadir"
+  fi
 }
 
 manage_lists_adguard() {
   echo "  Listas activas en AdGuard:"
-  awk '/^filters:/{f=1;next} /^[A-Za-z_]/{f=0} f && /^    name:/{sub(/^    name: /,"");print "    · " $0}' \
+  awk '/^filters:/{f=1;next} /^[A-Za-z_]/{f=0} f && /^  (  )?name:/{sub(/^ *name: */,"");print "    · " $0}' \
     "$AGH_YAML" 2>/dev/null || true
   echo
   echo "    1) Añadir listas recomendadas"
@@ -2730,19 +2811,10 @@ manage_lists_adguard() {
   local o; o=$(ask "Opción:")
   case "$o" in
     1)
-      local e a c added=0 r
-      systemctl stop "$AGH_SVC" 2>/dev/null || true
-      for e in "${LISTAS_RECOMENDADAS[@]}"; do
-        a="${e%%|*}"; c="${e##*|}"
-        agh_add_filter "$a" "$c"; r=$?
-        if   (( r == 0 )); then ok "$c"; added=$((added+1))
-        elif (( r == 2 )); then info "${DIM}ya estaba:${NC} $c"
-        else err "no se pudo añadir: $c"; fi
-      done
-      systemctl start "$AGH_SVC" 2>/dev/null || true
-      echo
-      (( added == 0 )) && info "No había ninguna nueva que añadir" \
-                       || ok "$added lista(s) añadidas; AdGuard las descarga al arrancar"
+      dns_transaction "$AGH_SVC" dns_add_adguard_lists || {
+        err "No se pudieron aplicar las listas de AdGuard"
+        return 1
+      }
       ;;
     2) systemctl restart "$AGH_SVC" 2>/dev/null && ok "AdGuard reiniciado" || err "No se pudo reiniciar" ;;
     *) : ;;
@@ -2753,8 +2825,9 @@ manage_lists() {
   clear_screen; step "Listas de bloqueo · $(engine_name)"
   if [[ "$ENGINE" == adguard ]]; then
     (( AGH_READY )) || { err "AdGuard no está listo (falta el asistente web)"; pause; return; }
-    manage_lists_adguard
-    pause; return
+    local result=0
+    manage_lists_adguard || result=$?
+    pause; return "$result"
   fi
   [[ -r /etc/pihole/gravity.db ]] || { err "Pi-hole no está instalado (falta gravity.db)"; pause; return; }
   local n; n=$(pihole-FTL sqlite3 /etc/pihole/gravity.db 'SELECT COUNT(*) FROM gravity;' 2>/dev/null)

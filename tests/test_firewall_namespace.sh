@@ -34,7 +34,11 @@ SERVICE_ENABLED=no
 STOP_CALLS=0
 NATIVE_TEST=ok
 STATE_TEST=ok
+FILTER_STOP_TEST=ok
 systemctl() {
+  if [[ "$1" == stop && "${*: -1}" == pihole-FTL && "$FILTER_STOP_TEST" == fail ]]; then
+    return 1
+  fi
   if [[ "$1" == show && "${*: -1}" == nexo-dns-firewall.service ]]; then
     [[ "$STATE_TEST" == ok ]] || return 1
     if [[ "$SERVICE_ACTIVE" == yes ]]; then
@@ -198,4 +202,26 @@ WEB_TEST='22'
 if install_firewall_quiet; then echo 'ERROR: aceptó conflicto con SSH'; exit 1; fi
 [[ $(nft -s list table inet nexo_dns) == "$old_live" ]]
 nft list table inet runtime_only >/dev/null
+WEB_TEST='9443s'
+CONF="$task_dir/nexo-dns.conf"
+PIHOLE_TOML="$task_dir/pihole.toml"
+UNBOUND_CONF="$task_dir/unbound.conf"
+printf 'configuración de prueba\n' > "$PIHOLE_TOML"
+fail_port_change() {
+  dns_touch_service pihole-FTL "$PIHOLE_TOML"
+  dns_prepare_firewall_port 9452 tcp || return 2
+  FILTER_STOP_TEST=fail
+  return 3
+}
+change_rc=0
+dns_transaction pihole-FTL fail_port_change || change_rc=$?
+if [[ "$change_rc" -ne 3 ]]; then echo "ERROR: código de salida inesperado: $change_rc"; exit 1; fi
+if ! grep -Fq '9452' <<<"$(nft -s list table inet nexo_dns)"; then
+  echo 'ERROR: se retiró la protección de transición'
+  exit 1
+fi
+if [[ $(cat "$PIHOLE_TOML") != 'configuración de prueba' ]]; then
+  echo 'ERROR: se alteró la configuración después de una detención fallida'
+  exit 1
+fi
 echo 'PASS: carga real, HTTPS, Tailscale, idempotencia, rollback, SSH y tablas ajenas'

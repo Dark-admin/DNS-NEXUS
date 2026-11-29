@@ -95,7 +95,14 @@ systemctl() {
       if [[ -f "$p.enabled" ]]; then echo enabled; else echo disabled; return 1; fi ;;
     enable) touch "$p.enabled"; [[ "$1" != --now ]] || systemctl start "$service" ;;
     disable) rm -f "$p.enabled"; [[ "$1" != --now ]] || systemctl stop "$service" ;;
-    stop) printf 'stop:%s\n' "$service" >> "$TEST_DIR/events"; rm -f "$p.active" ;;
+    stop)
+      printf 'stop:%s\n' "$service" >> "$TEST_DIR/events"
+      [[ ! -f "$p.fail-stop" ]] || return 1
+      if [[ "$service" == AdGuardHome && -f "$p.active" && -f "$p.persist-on-stop" ]]; then
+        printf '# ajustes persistidos al detener AdGuard\n' >> "$AGH_YAML"
+        rm -f "$p.persist-on-stop"
+      fi
+      rm -f "$p.active" ;;
     restart) systemctl stop "$service" && systemctl start "$service" ;;
     start)
       [[ -f "$p.exists" ]] || return 1
@@ -408,6 +415,107 @@ dns_transaction "pihole-FTL $AGH_SVC" failed_change
         events = (self.path / 'events').read_text().splitlines()
         self.assertLess(events.index('stop:AdGuardHome'), events.index('firewall-restored'))
         self.assertLess(events.index('firewall-restored'), events.index('start:pihole-FTL'))
+
+    def test_rollback_preserves_current_firewall_when_service_cannot_stop(self):
+        result = self.shell(r'''
+fw_active() { return 0; }
+fw_snapshot() { :; }
+fw_restore_snapshot() { touch "$TEST_DIR/restored-firewall"; }
+failed_change() {
+  dns_touch_service "$AGH_SVC" "$AGH_YAML"
+  txn_fw_changed=1
+  touch "$TEST_DIR/AdGuardHome.fail-stop"
+  return 1
+}
+dns_transaction "$AGH_SVC" failed_change
+''')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Reversión incompleta", result.stdout)
+        self.assertFalse((self.path / "restored-firewall").exists())
+
+    def test_rollback_preserves_current_firewall_when_config_cannot_restore(self):
+        result = self.shell(r'''
+fw_active() { return 0; }
+fw_snapshot() { :; }
+fw_restore_snapshot() { touch "$TEST_DIR/restored-firewall"; }
+dns_restore_file() { return 1; }
+failed_change() {
+  dns_touch_service pihole-FTL "$PIHOLE_TOML"
+  txn_fw_changed=1
+  txn_resolved=1
+  return 1
+}
+dns_transaction pihole-FTL failed_change
+''')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Reversión incompleta", result.stdout)
+        self.assertFalse((self.path / "restored-firewall").exists())
+        self.assertFalse(self.state("pihole-FTL")[0])
+        self.assertNotIn("stop:systemd-resolved", (self.path / "events").read_text())
+
+    def test_adguard_lists_keep_existing_yaml_indentation(self):
+        result = self.shell(r'''
+ENGINE=adguard
+systemctl start "$AGH_SVC"
+printf '\nfilters:\n- enabled: true\n  url: https://example.org/list\n  name: Existing\n  id: 15\n' >> "$AGH_YAML"
+LISTAS_RECOMENDADAS=('https://example.org/extra|Extra')
+ask() { echo 1; }
+dns_healthy() { return 0; }
+agh_validate_config() {
+  [[ "$2" != "$AGH_DIR" && "$1" == "$2/AdGuardHome.yaml" ]] || return 1
+  printf '# migración del validador\n' >> "$1"
+}
+manage_lists_adguard
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        config = (self.path / "AdGuardHome.yaml").read_text()
+        self.assertEqual(config.count("\n- enabled: true\n"), 2)
+        self.assertNotIn("migración del validador", config)
+        self.assertTrue(self.state("AdGuardHome")[0])
+
+    def test_adguard_lists_validate_before_replacing_current_yaml(self):
+        result = self.shell(r'''
+ENGINE=adguard
+systemctl start "$AGH_SVC"
+cp "$AGH_YAML" "$TEST_DIR/before.yaml"
+LISTAS_RECOMENDADAS=('https://example.org/extra|Extra')
+agh_validate_config() {
+  cmp -s "$AGH_YAML" "$TEST_DIR/before.yaml" &&
+    grep -q 'example.org/extra' "$1" && touch "$TEST_DIR/validated-copy"
+  return 1
+}
+ask() { echo 1; }
+manage_lists_adguard
+''')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertTrue((self.path / "validated-copy").is_file())
+        self.assertEqual((self.path / "AdGuardHome.yaml").read_bytes(),
+                         (self.path / "before.yaml").read_bytes())
+        self.assertTrue(self.state("AdGuardHome")[0])
+
+    def test_adguard_lists_restore_previous_config_after_failed_start(self):
+        result = self.shell(r'''
+ENGINE=adguard
+systemctl start "$AGH_SVC"
+printf '\nfilters: []\n' >> "$AGH_YAML"
+cp "$AGH_YAML" "$TEST_DIR/before.yaml"
+printf '# ajustes persistidos al detener AdGuard\n' >> "$TEST_DIR/before.yaml"
+touch "$TEST_DIR/AdGuardHome.persist-on-stop"
+LISTAS_RECOMENDADAS=('https://example.org/extra|Extra')
+live_systemctl=$(declare -f systemctl)
+eval "${live_systemctl/systemctl ()/fixture_systemctl ()}"
+systemctl() {
+  if [[ "$1" == start && "${@: -1}" == "$AGH_SVC" ]] &&
+     grep -q 'example.org/extra' "$AGH_YAML"; then return 1; fi
+  fixture_systemctl "$@"
+}
+ask() { echo 1; }
+manage_lists_adguard
+''')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.path / "AdGuardHome.yaml").read_bytes(),
+                         (self.path / "before.yaml").read_bytes())
+        self.assertTrue(self.state("AdGuardHome")[0])
 
     def test_missing_admin_hash_keeps_adguard_in_setup_state(self):
         result = self.shell(r'''
