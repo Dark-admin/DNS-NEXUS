@@ -169,6 +169,48 @@ bench_dns --json --layer filter --samples 2 --names "$TEST_NAMES"
         self.assertEqual(first['p95_ms'], 12)
         self.assertEqual(repeated['noerror'], 2)
 
+    def test_bench_records_submillisecond_latency_and_marked_stale_answers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            names = Path(folder, 'names')
+            names.write_text('example.com A\n', encoding='ascii')
+            result = self.shell(r'''
+dig() {
+  [[ " $* " == *' -u '* ]] || return 1
+  printf ';; ->>HEADER<<- status: NOERROR\n; EDE: 3 (Stale Answer)\n'
+  printf 'example.com. 30 IN A 192.0.2.1\n;; Query time: 147 usec\n'
+}
+sleep() { :; }
+bench_dns --json --microseconds --layer unbound --samples 2 --names "$TEST_NAMES"
+''', TEST_NAMES=str(names))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        first, repeated = json.loads(result.stdout)['results']
+        self.assertEqual(first['p95_us'], 147)
+        self.assertEqual(repeated['timed_samples'], 2)
+        self.assertEqual(repeated['ede_stale'], 2)
+        self.assertNotIn('p95_ms', first)
+
+    def test_bench_accepts_windows_line_endings_and_svcb_owner_name(self):
+        with tempfile.TemporaryDirectory() as folder:
+            names = Path(folder, 'names')
+            names.write_bytes(b'# corpus\r\n_dns.resolver.arpa. SVCB\r\nexample.org\r\n')
+            result = self.shell(r'''
+dig() {
+  printf ';; ->>HEADER<<- status: NOERROR\n'
+  case " $* " in
+    *' -q _dns.resolver.arpa. -t SVCB '*) printf '_dns.resolver.arpa. 60 IN SVCB 1 resolver.example.org.\n' ;;
+    *' -q example.org -t A '*) printf 'example.org. 60 IN A 192.0.2.1\n' ;;
+    *) return 1 ;;
+  esac
+  printf ';; Query time: 3 msec\n'
+}
+sleep() { :; }
+bench_dns --json --layer filter --samples 1 --names "$TEST_NAMES"
+''', TEST_NAMES=str(names))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        report = json.loads(result.stdout)
+        self.assertEqual(report['pairs'], 2)
+        self.assertEqual(report['results'][0]['timed_samples'], 2)
+
     def test_bench_rejects_option_like_query_names_without_querying(self):
         with tempfile.TemporaryDirectory() as folder:
             names = Path(folder, 'names')

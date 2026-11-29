@@ -605,6 +605,9 @@ dig_short() { dig +short "$@" 2>/dev/null | grep -v '^;;' | head -1; }
 
 valid_dns_name() {
   local name=${1%.} label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+  if [[ "${2:-}" == SVCB || "${2:-}" == HTTPS ]]; then
+    label="($label|_[A-Za-z0-9]([A-Za-z0-9-]{0,60}[A-Za-z0-9])?)"
+  fi
   [[ ${#name} -le 253 && "$name" =~ ^$label(\.$label)+$ ]]
 }
 
@@ -3111,24 +3114,28 @@ health_check() {
 # `dig` mide el intercambio DNS. El primer pase refleja la caché que ya
 # existe y las repeticiones permiten observar el comportamiento en caliente.
 bench_phase() {
-  local json=$1 layer=$2 server=$3 port=$4 phase=$5 rounds=$6; shift 6
-  local pair name type answer code ms rc round
-  local total=0 noerror=0 nodata=0 nxdomain=0 servfail=0 timeout=0 other=0
+  local json=$1 layer=$2 server=$3 port=$4 phase=$5 rounds=$6 units=$7; shift 7
+  local pair name type answer code duration rc round display_unit=msec
+  local total=0 noerror=0 nodata=0 nxdomain=0 servfail=0 timeout=0 other=0 ede_stale=0
   local deadline=$((SECONDS + 60)) skipped=0 p50=null p95=null p99=null
-  local -a times=()
+  local -a times=() query_flags=()
+  if [[ "$units" == us ]]; then display_unit=usec; query_flags=(-u); fi
   for (( round=0; round<rounds; round++ )); do
     for pair; do
       if (( SECONDS >= deadline )); then skipped=$((skipped + 1)); continue; fi
       name=${pair% *}; type=${pair##* }
       total=$((total + 1))
-      if answer=$(dns_query "$server" "$port" "$name" "$type" 2>/dev/null); then
+      if answer=$(dns_query "$server" "$port" "$name" "$type" "${query_flags[@]}" 2>/dev/null); then
+        if grep -Eq '^;{1,2}[[:space:]]+EDE: (3|19)([[:space:]]|$)' <<<"$answer"; then
+          ede_stale=$((ede_stale + 1))
+        fi
         code=$(dns_rcode <<<"$answer")
         case "$code" in
           NOERROR)
             if dns_answer_has_record "$type" <<<"$answer"; then
-              ms=$(awk '/^;; Query time: [0-9]+ msec/ {print $4; exit}' <<<"$answer")
-              if [[ "$ms" =~ ^[0-9]+$ ]]; then
-                times+=("$ms"); noerror=$((noerror + 1))
+              duration=$(awk -v unit="$display_unit" '/^;; Query time: [0-9]+ / && $5==unit {print $4; exit}' <<<"$answer")
+              if [[ "$duration" =~ ^[0-9]+$ ]]; then
+                times+=("$duration"); noerror=$((noerror + 1))
               else other=$((other + 1)); fi
             else nodata=$((nodata + 1)); fi ;;
           NXDOMAIN) nxdomain=$((nxdomain + 1)) ;;
@@ -3147,25 +3154,27 @@ bench_phase() {
       {values[NR]=$1} END {print values[int((NR*50+99)/100)], values[int((NR*95+99)/100)], values[int((NR*99+99)/100)]}')
   fi
   if (( json )); then
-    printf '{"layer":"%s","server":"%s","port":%s,"phase":"%s","queries":%s,"noerror":%s,"nodata":%s,"nxdomain":%s,"servfail":%s,"timeout":%s,"other":%s,"skipped":%s,"p50_ms":%s,"p95_ms":%s,"p99_ms":%s}' \
-      "$layer" "$server" "$port" "$phase" "$total" "$noerror" "$nodata" "$nxdomain" "$servfail" "$timeout" "$other" "$skipped" "$p50" "$p95" "$p99"
+    printf '{"layer":"%s","server":"%s","port":%s,"phase":"%s","queries":%s,"noerror":%s,"nodata":%s,"nxdomain":%s,"servfail":%s,"timeout":%s,"other":%s,"skipped":%s,"timed_samples":%s,"ede_stale":%s,"p50_%s":%s,"p95_%s":%s,"p99_%s":%s}' \
+      "$layer" "$server" "$port" "$phase" "$total" "$noerror" "$nodata" "$nxdomain" "$servfail" "$timeout" "$other" "$skipped" \
+      "$noerror" "$ede_stale" "$units" "$p50" "$units" "$p95" "$units" "$p99"
   else
-    printf '%s %s:%s · %s · %s/%s útiles · p50/p95/p99 %s/%s/%s ms\n' \
-      "$layer" "$server" "$port" "$phase" "$noerror" "$total" "${p50/null/-}" "${p95/null/-}" "${p99/null/-}"
-    printf '  NODATA/bloqueo=%s NXDOMAIN=%s SERVFAIL=%s sin respuesta=%s otros=%s omitidas=%s\n' \
-      "$nodata" "$nxdomain" "$servfail" "$timeout" "$other" "$skipped"
+    printf '%s %s:%s · %s · %s/%s útiles · p50/p95/p99 %s/%s/%s %s\n' \
+      "$layer" "$server" "$port" "$phase" "$noerror" "$total" "${p50/null/-}" "${p95/null/-}" "${p99/null/-}" "$units"
+    printf '  NODATA/bloqueo=%s NXDOMAIN=%s SERVFAIL=%s sin respuesta=%s otros=%s omitidas=%s marcadas vencidas por EDE=%s\n' \
+      "$nodata" "$nxdomain" "$servfail" "$timeout" "$other" "$skipped" "$ede_stale"
   fi
   (( noerror > 0 ))
 }
 
 bench_dns() {
-  local json=0 rounds=2 corpus="" selection=both server=127.0.0.1
+  local json=0 rounds=2 corpus="" selection=both server=127.0.0.1 units=ms
   local filter_port=$PIHOLE_PORT unbound_port=$UNBOUND_PORT
-  local name type extra layer phase port samples result failed=0
+  local line name type extra layer phase port samples result failed=0
   local -a pairs=() layers=(filter unbound) results=()
   while (( $# )); do
     case "$1" in
       --json) json=1; shift; continue ;;
+      --microseconds) units=us; shift; continue ;;
       --names) corpus=${2:-} ;;
       --layer) selection=${2:-} ;;
       --samples) rounds=${2:-} ;;
@@ -3186,10 +3195,11 @@ bench_dns() {
   need dig || { err "bench requiere dig (paquete dnsutils)" >&2; return 1; }
   if [[ -n "$corpus" ]]; then
     [[ -f "$corpus" && -r "$corpus" ]] || { err "No se puede leer el corpus" >&2; return 2; }
-    while read -r name type extra || [[ -n "$name" ]]; do
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      read -r name type extra <<<"${line%$'\r'}"
       [[ -z "$name" || "$name" == '#'* ]] && continue
       type=${type:-A}
-      if ! valid_dns_name "$name" || ! [[ "$type" =~ ^(A|AAAA|HTTPS|SVCB)$ && -z "$extra" ]]; then
+      if ! valid_dns_name "$name" "$type" || ! [[ "$type" =~ ^(A|AAAA|HTTPS|SVCB)$ && -z "$extra" ]]; then
         err "Corpus inválido. Usa un dominio y opcionalmente A, AAAA, HTTPS o SVCB por línea" >&2; return 2
       fi
       pairs+=("$name $type")
@@ -3204,7 +3214,7 @@ bench_dns() {
     if [[ "$layer" == filter ]]; then port=$((10#$filter_port)); else port=$((10#$unbound_port)); fi
     for phase in first_pass repeat; do
       samples=1; [[ "$phase" != repeat ]] || samples=$rounds
-      result=$(bench_phase "$json" "$layer" "$server" "$port" "$phase" "$samples" "${pairs[@]}") || failed=1
+      result=$(bench_phase "$json" "$layer" "$server" "$port" "$phase" "$samples" "$units" "${pairs[@]}") || failed=1
       if (( json )); then results+=("$result"); else printf '%s\n' "$result"; fi
     done
   done

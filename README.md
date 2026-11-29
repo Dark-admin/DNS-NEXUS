@@ -428,14 +428,21 @@ El estado de la zona no sustituye las pruebas de resolución y DNSSEC de
 ```bash
 bash nexo-dns.sh bench --json
 bash nexo-dns.sh bench --json --layer filter --server 192.168.1.53 --filter-port 53
-bash nexo-dns.sh bench --json --layer unbound --unbound-port 5335 --names corpus.txt --samples 3
+bash nexo-dns.sh bench --json --microseconds --layer unbound --unbound-port 5335 --names corpus.txt --samples 3
 ```
 
 Para medir desde otro equipo de tu LAN, sustituye la IP del ejemplo por la de
 tu filtro. El corpus admite hasta 50 pares `dominio tipo` con `A`, `AAAA`,
-`HTTPS` o `SVCB`, uno por línea. `first_pass` usa la caché existente y `repeat`
-repite el corpus. El comando informa p50, p95, p99, fallos y muestras omitidas
-por tiempo. Cada fase está acotada y deja la caché en servicio. Para medir en
+`HTTPS` o `SVCB`, uno por línea, incluso con finales de línea de Windows.
+Admite nombres de servicio como `_dns.resolver.arpa. SVCB`.
+`first_pass` usa la caché existente y `repeat` repite el corpus. El comando
+informa p50, p95, p99, respuestas cronometradas, fallos y muestras omitidas.
+`--microseconds` requiere un `dig` que admita `-u`. En JSON usa
+`p50_us`, `p95_us` y `p99_us`. Sin la opción, conserva los campos en milisegundos.
+`ede_stale` cuenta las respuestas que el servidor marcó como vencidas con EDE
+3 o 19. Un cero solo significa que no se observó esa marca.
+
+Cada fase está acotada y deja la caché en servicio. Para medir en
 frío, usa instancias nuevas en un entorno de pruebas. Compara cada capa por
 separado para evitar que una caliente a la otra.
 
