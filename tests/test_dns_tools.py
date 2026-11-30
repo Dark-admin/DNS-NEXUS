@@ -425,6 +425,171 @@ unbound_reload_if_compatible "$TEST_OLD"
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertNotIn('reload_keep_cache', result.stdout)
 
+    def perf_fixture(self, initial="false", engine="pihole", sleep_result=0,
+                     term_on_enable=False, fail_restore=False):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        log = root / "FTL.log"
+        state = root / "performance"
+        events = root / "events"
+        log.write_text("inicio\n", encoding="utf-8")
+        state.write_text(initial + "\n", encoding="ascii")
+        code = r'''
+ENGINE=$TEST_ENGINE
+PH_MAJOR=6
+FTL_LOG=$TEST_LOG
+ph_get() { cat "$TEST_STATE"; }
+ph_set() {
+  if [[ "${TEST_FAIL_RESTORE:-0}" == 1 && "$2" == false ]]; then
+    printf 'set:%s\n' "$2" >> "$TEST_EVENTS"
+    return 1
+  fi
+  printf '%s\n' "$2" > "$TEST_STATE"
+  printf 'set:%s\n' "$2" >> "$TEST_EVENTS"
+  [[ "${TEST_TERM_ON_ENABLE:-0}" == 1 && "$2" == true ]] && kill -TERM "$BASHPID"
+  return 0
+}
+emit_window() {
+  local cache=$1 name
+  printf '%s\n' "$cache" >> "$FTL_LOG"
+  while IFS= read -r name; do
+    if [[ "$name" == 'check_blocking (primary path)' ]]; then
+      printf '[2026-11-29 12:05:00.001 1083M] Query perf [%s]: 100 calls, avg 12.3 us, max 2100.0 us, 1 slow (>1ms, 1.0%%)\n' "$name" >> "$FTL_LOG"
+    else
+      printf '[2026-11-29 12:05:00.002 1083M] Query perf [%s]: no calls in last 5 minutes\n' "$name" >> "$FTL_LOG"
+    fi
+  done <<'EOF'
+new_query (total under lock)
+findClientID
+findDomainID
+check_blocking (primary path)
+reply (total under lock)
+check_blocking -> allowlist (miss path)
+check_blocking -> denylist/gravity (miss path)
+check_blocking (CNAME path, per-hop)
+check_domain_blocked -> exact denylist
+check_domain_blocked -> gravity+antigravity
+check_domain_blocked -> regex denylist
+EOF
+}
+sleep() {
+  if [[ ! -e "$FTL_LOG.emitted" ]]; then
+    [[ "$TEST_INITIAL" == false ]] && emit_window '[2026-11-29 12:00:00.000 1083M] FTL cache stats: no queries in last 5 minutes'
+    emit_window '[2026-11-29 12:05:00.000 1083M] FTL cache stats: 100 queries, 80 hits (80.0%), 20 misses (20.0%)'
+    : > "$FTL_LOG.emitted"
+  fi
+  return "$TEST_SLEEP_RESULT"
+}
+bench_dns() { printf 'BENCH_OK\n'; }
+pihole_perf_diagnostic 10
+'''
+        result = self.shell(
+            code,
+            TEST_ENGINE=engine,
+            TEST_LOG=str(log),
+            TEST_STATE=str(state),
+            TEST_EVENTS=str(events),
+            TEST_SLEEP_RESULT=str(sleep_result),
+            TEST_INITIAL=initial,
+            TEST_TERM_ON_ENABLE="1" if term_on_enable else "0",
+            TEST_FAIL_RESTORE="1" if fail_restore else "0",
+        )
+        return result, state.read_text(encoding="ascii").strip(), (
+            events.read_text(encoding="ascii") if events.exists() else ""
+        )
+
+    def test_pihole_perf_restores_disabled_setting_after_success(self):
+        result, state, events = self.perf_fixture()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(state, "false")
+        self.assertEqual(events.splitlines(), ["set:true", "set:false"])
+        self.assertIn("80.0%", result.stdout)
+        self.assertIn("BENCH_OK", result.stdout)
+
+    def test_pihole_perf_keeps_previously_enabled_setting(self):
+        result, state, events = self.perf_fixture(initial="true")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(state, "true")
+        self.assertEqual(events, "")
+
+    def test_pihole_perf_restores_setting_after_collection_failure(self):
+        result, state, events = self.perf_fixture(sleep_result=1)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(state, "false")
+        self.assertEqual(events.splitlines(), ["set:true", "set:false"])
+
+    def test_pihole_perf_arms_restore_before_enabling(self):
+        result, state, events = self.perf_fixture(term_on_enable=True)
+        self.assertEqual(result.returncode, 143, result.stdout + result.stderr)
+        self.assertEqual(state, "false")
+        self.assertEqual(events.splitlines(), ["set:true", "set:false"])
+
+    def test_pihole_perf_reports_failed_restoration(self):
+        result, state, events = self.perf_fixture(fail_restore=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(state, "true")
+        self.assertEqual(events.splitlines(), ["set:true", "set:false"])
+        self.assertIn("No se pudo restaurar", result.stderr)
+
+    def test_pihole_perf_rejects_adguard_without_mutation(self):
+        result, state, events = self.perf_fixture(engine="adguard")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(state, "false")
+        self.assertEqual(events, "")
+        self.assertIn("Pi-hole", result.stdout)
+
+    def test_pihole_perf_parser_reports_cache_and_slow_paths(self):
+        result = self.shell(r'''
+pihole_perf_parse <<'EOF'
+[2026-11-29 12:00:00.000 1083M] FTL cache stats: 100 queries, 80 hits (80.0%), 20 misses (20.0%)
+[2026-11-29 12:00:00.001 1083M] Query perf [new_query (total under lock)]: no calls in last 5 minutes
+[2026-11-29 12:00:00.002 1083M] Query perf [findClientID]: no calls in last 5 minutes
+[2026-11-29 12:00:00.003 1083M] Query perf [findDomainID]: no calls in last 5 minutes
+[2026-11-29 12:00:00.004 1083M] Query perf [check_blocking (primary path)]: 100 calls, avg 12.3 us, max 2100.0 us, 1 slow (>1ms, 1.0%)
+[2026-11-29 12:00:00.005 1083M] Query perf [reply (total under lock)]: no calls in last 5 minutes
+[2026-11-29 12:00:00.006 1083M] Query perf [check_blocking -> allowlist (miss path)]: no calls in last 5 minutes
+[2026-11-29 12:00:00.007 1083M] Query perf [check_blocking -> denylist/gravity (miss path)]: no calls in last 5 minutes
+[2026-11-29 12:00:00.008 1083M] Query perf [check_blocking (CNAME path, per-hop)]: no calls in last 5 minutes
+[2026-11-29 12:00:00.009 1083M] Query perf [check_domain_blocked -> exact denylist]: no calls in last 5 minutes
+[2026-11-29 12:00:00.010 1083M] Query perf [check_domain_blocked -> gravity+antigravity]: no calls in last 5 minutes
+[2026-11-29 12:00:00.011 1083M] Query perf [check_domain_blocked -> regex denylist]: no calls in last 5 minutes
+EOF
+''')
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("100 consultas", result.stdout)
+        self.assertIn("80 aciertos", result.stdout)
+        self.assertIn("check_blocking (primary path)", result.stdout)
+        self.assertIn("2100.0", result.stdout)
+
+    def test_pihole_perf_parser_marks_incomplete_or_malformed_metrics(self):
+        for metrics in (
+            "Query perf [check_blocking]: 2 calls, avg 1 us, max 2 us, 0 slow (>1ms, 0.0%)\n",
+            "FTL cache stats: NaN queries, 1 hits (x%), 2 misses (x%)\n",
+            "FTL cache stats: 1 queries, 1 hits (100.0%), 0 misses (0.0%)\n"
+            "Query perf [new_query (total under lock)]: 1 calls, avg 1.0 us, max 1.0 us, 0 slow (>1ms, 0.0%)\n",
+        ):
+            with self.subTest(metrics=metrics):
+                result = self.shell("printf '%s' \"$TEST_METRICS\" | pihole_perf_parse",
+                                    TEST_METRICS=metrics)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("Evidencia insuficiente", result.stdout)
+
+    def test_perf_command_is_recognized_before_root_gate(self):
+        result = subprocess.run(
+            ["bash", str(ROOT / "nexo-dns.sh"), "perf", "--seconds", "9"],
+            cwd=ROOT,
+            env=dict(os.environ, NO_COLOR="1"),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Orden desconocida", result.stdout)
+        self.assertIn("entre 10 y 900", result.stdout + result.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

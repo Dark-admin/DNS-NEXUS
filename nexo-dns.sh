@@ -15,6 +15,7 @@
 #     sudo bash nexo-dns.sh status       → estado
 #     sudo bash nexo-dns.sh health       → chequeo con pruebas reales
 #     sudo bash nexo-dns.sh audit        → auditoría de seguridad sin cambios
+#     sudo bash nexo-dns.sh perf         → diagnóstico temporal de Pi-hole
 #     sudo bash nexo-dns.sh optimize     → reaplica la optimización
 #     bash nexo-dns.sh bench --json      → mide latencia del filtro y Unbound
 #     sudo bash nexo-dns.sh security     → qué hay expuesto a internet
@@ -47,6 +48,7 @@ CONF=/etc/nexo-dns.conf
 UNBOUND_CONF=/etc/unbound/unbound.conf.d/pi-hole.conf
 PIHOLE_TOML=/etc/pihole/pihole.toml
 FTL_DB=/etc/pihole/pihole-FTL.db
+FTL_LOG=/var/log/pihole/FTL.log
 BACKUP_ROOT=/var/backups/nexo-dns
 # AdGuard Home no tiene paquete en Debian ni en Ubuntu: su instalador oficial
 # deja un binario Go en /opt con su propio servicio systemd.
@@ -1217,6 +1219,7 @@ detect_hw() {
 
 # ═════════════════════════════════════════════════════ CONFIG DE UNBOUND ═══════
 OPT_REFERRAL=""; OPT_MIN_TTL=""
+PERF_SECONDS=300
 
 unbound_min_ttl() {
   local value max=${1:-300}
@@ -1239,6 +1242,19 @@ parse_optimize_args() {
       *) err "Uso: optimize [--referral standard|extra] [--min-ttl 0..300]" >&2; return 2 ;;
     esac
     shift 2
+  done
+}
+
+parse_perf_args() {
+  PERF_SECONDS=300
+  while (( $# )); do
+    case "$1" in
+      --seconds)
+        [[ "${2:-}" =~ ^[0-9]+$ ]] && (( 10#${2:-0} >= 10 && 10#${2:-0} <= 900 )) \
+          || { err "--seconds requiere un valor entre 10 y 900" >&2; return 2; }
+        PERF_SECONDS=$((10#$2)); shift 2 ;;
+      *) err "Uso: perf [--seconds 10..900]" >&2; return 2 ;;
+    esac
   done
 }
 
@@ -3277,6 +3293,173 @@ bench_dns() {
   (( failed == 0 ))
 }
 
+# Resume una ventana emitida por debug.performance de Pi-hole FTL. Solo acepta
+# el formato numérico conocido; una línea incompleta nunca se presenta como una
+# medición válida.
+pihole_perf_parse() {
+  local line cache_seen=0 paths_seen=0 queries=0 hits=0 misses=0 hit_rate=""
+  local calls avg maximum slow name path_output="" blocking_slow=0
+  local cache_re='^.*FTL cache stats: ([0-9]+) queries, ([0-9]+) hits \(([0-9]+([.][0-9]+)?)%\), ([0-9]+) misses \(([0-9]+([.][0-9]+)?)%\)$'
+  local empty_cache_re='^.*FTL cache stats: no queries in last 5 minutes$'
+  local path_re='^.*Query perf \[(.*)\]: ([0-9]+) calls, avg ([0-9]+([.][0-9]+)?) us, max ([0-9]+([.][0-9]+)?) us, ([0-9]+) slow \(>1ms, ([0-9]+([.][0-9]+)?)%\)$'
+  local no_calls_re='^.*Query perf \[(.*)\]: no calls in last 5 minutes$'
+  declare -A seen=()
+  while IFS= read -r line; do
+    if [[ "$line" == *'FTL cache stats:'* ]]; then
+      if [[ "$line" =~ $cache_re ]]; then
+        cache_seen=$((cache_seen + 1))
+        queries=${BASH_REMATCH[1]}; hits=${BASH_REMATCH[2]}
+        hit_rate=${BASH_REMATCH[3]}; misses=${BASH_REMATCH[5]}
+      elif [[ "$line" =~ $empty_cache_re ]]; then
+        cache_seen=$((cache_seen + 1)); queries=0; hits=0; misses=0; hit_rate="0.0"
+      else
+        warn "Evidencia insuficiente: métricas de caché mal formadas"
+        return 1
+      fi
+    elif [[ "$line" == *'Query perf ['* ]]; then
+      if [[ "$line" =~ $no_calls_re ]]; then
+        name=${BASH_REMATCH[1]}; calls=""
+      elif [[ "$line" =~ $path_re ]]; then
+        name=${BASH_REMATCH[1]}; calls=${BASH_REMATCH[2]}
+        avg=${BASH_REMATCH[3]}; maximum=${BASH_REMATCH[5]}
+        slow=${BASH_REMATCH[7]}
+      else
+        warn "Evidencia insuficiente: métricas de ruta mal formadas"
+        return 1
+      fi
+      case "$name" in
+        'new_query (total under lock)'|findClientID|findDomainID|\
+        'check_blocking (primary path)'|'reply (total under lock)'|\
+        'check_blocking -> allowlist (miss path)'|\
+        'check_blocking -> denylist/gravity (miss path)'|\
+        'check_blocking (CNAME path, per-hop)'|\
+        'check_domain_blocked -> exact denylist'|\
+        'check_domain_blocked -> gravity+antigravity'|\
+        'check_domain_blocked -> regex denylist') ;;
+        *) warn "Evidencia insuficiente: ruta de rendimiento desconocida"; return 1 ;;
+      esac
+      [[ -z "${seen[$name]+x}" ]] \
+        || { warn "Evidencia insuficiente: ruta de rendimiento duplicada"; return 1; }
+      seen["$name"]=1; paths_seen=$((paths_seen + 1))
+      if [[ -n "$calls" ]]; then
+        path_output+="    $name · $calls llamadas · media $avg µs · máximo $maximum µs · $slow "
+        [[ "$slow" == 1 ]] && path_output+="operación lenta" || path_output+="operaciones lentas"
+        path_output+=$'\n'
+        if [[ "$name" == check_blocking* || "$name" == check_domain_blocked* ]] && (( 10#$slow > 0 )); then
+          blocking_slow=1
+        fi
+      fi
+    fi
+  done
+  if (( cache_seen != 1 || paths_seen != 11 || queries != hits + misses )); then
+    warn "Evidencia insuficiente: falta una ventana completa de Pi-hole FTL"
+    return 1
+  fi
+  echo "  Pi-hole FTL: $queries consultas · caché $hit_rate% ($hits aciertos, $misses fallos)"
+  printf '%s' "$path_output"
+  if (( queries == 0 )); then
+    warn "La ventana fue completa, pero no hubo consultas suficientes para evaluar el bloqueo"
+  elif (( blocking_slow == 0 )); then
+    ok "No se observaron rutas de bloqueo por encima de 1 ms"
+  else
+    warn "Alguna ruta de bloqueo superó 1 ms; las filas son mediciones anidadas y no se suman"
+  fi
+}
+
+pihole_perf_last_window() {
+  awk '
+    /FTL cache stats:/ { block++; content = "" }
+    block { content = content $0 ORS }
+    END { printf "%s", content }
+  '
+}
+
+# El subshell limita las trampas y garantiza restauración incluso si la
+# recolección, el parser o bench fallan.
+pihole_perf_diagnostic() (
+  local seconds=${1:-300} previous restore_needed=0 inode bytes current_inode current_bytes
+  local tmp="" window="" required restored
+  pihole_perf_cleanup() {
+    local exit_rc=$1
+    trap - EXIT INT TERM
+    if (( restore_needed )); then
+      if ! ph_set debug.performance "$previous" >/dev/null 2>&1; then
+        err "No se pudo restaurar debug.performance=$previous" >&2
+        exit_rc=1
+      else
+        restored=$(ph_get debug.performance 2>/dev/null) || restored=""
+        restored=${restored//[[:space:]]/}
+        if [[ "$restored" != "$previous" ]]; then
+          err "No se pudo comprobar la restauración de debug.performance" >&2
+          exit_rc=1
+        fi
+      fi
+    fi
+    [[ -z "$tmp" ]] || rm -f -- "$tmp"
+    [[ -z "$window" ]] || rm -f -- "$window"
+    exit "$exit_rc"
+  }
+  pihole_perf_refresh_slice() {
+    current_inode=$(stat -c '%i' -- "$FTL_LOG") || return 1
+    current_bytes=$(stat -c '%s' -- "$FTL_LOG") || return 1
+    if [[ "$current_inode" != "$inode" || "$current_bytes" -lt "$bytes" ]]; then
+      warn "Evidencia insuficiente: el registro de Pi-hole rotó durante la medición"
+      return 1
+    fi
+    tail -c "+$((bytes + 1))" -- "$FTL_LOG" > "$tmp"
+  }
+  pihole_perf_wait_for_dumps() {
+    local target=$1 timeout=$2 waited=0 count
+    while (( waited <= timeout )); do
+      pihole_perf_refresh_slice || return 1
+      count=$(grep -c 'FTL cache stats:' "$tmp" || true)
+      if (( count >= target )); then
+        sleep 1 || return 1
+        pihole_perf_refresh_slice
+        return $?
+      fi
+      sleep 1 || return 1
+      waited=$((waited + 1))
+    done
+    return 1
+  }
+  [[ "$ENGINE" == pihole ]] || { err "El diagnóstico perf solo está disponible con Pi-hole"; return 1; }
+  (( PH_MAJOR >= 6 )) || { err "El diagnóstico perf requiere Pi-hole v6"; return 1; }
+  [[ "$seconds" =~ ^[0-9]+$ ]] && (( seconds >= 10 && seconds <= 900 )) \
+    || { err "La ventana debe estar entre 10 y 900 segundos"; return 2; }
+  [[ -f "$FTL_LOG" && -r "$FTL_LOG" ]] \
+    || { err "No se puede leer $FTL_LOG"; return 1; }
+  previous=$(ph_get debug.performance) || { err "No se pudo leer debug.performance"; return 1; }
+  previous=${previous//[[:space:]]/}
+  [[ "$previous" == true || "$previous" == false ]] \
+    || { err "Valor inesperado de debug.performance"; return 1; }
+  inode=$(stat -c '%i' -- "$FTL_LOG") || return 1
+  bytes=$(stat -c '%s' -- "$FTL_LOG") || return 1
+  trap 'pihole_perf_cleanup $?' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  tmp=$(mktemp) || return 1
+  window=$(mktemp) || return 1
+  if [[ "$previous" == false ]]; then
+    restore_needed=1
+    ph_set debug.performance true >/dev/null || return 1
+    restored=$(ph_get debug.performance) || return 1
+    restored=${restored//[[:space:]]/}
+    [[ "$restored" == true ]] || { err "Pi-hole no activó debug.performance"; return 1; }
+  fi
+  required=1; [[ "$previous" == false ]] && required=2
+  info "Midiendo una ventana completa de Pi-hole; puede tardar entre cinco y diez minutos"
+  if ! pihole_perf_wait_for_dumps "$required" "$((seconds * required + 10))"; then
+    warn "Evidencia insuficiente: Pi-hole no completó una ventana de cinco minutos"
+    return 1
+  fi
+  pihole_perf_last_window < "$tmp" > "$window" || return 1
+  pihole_perf_parse < "$window" || return 1
+  echo
+  info "Latencia observada sin vaciar la caché"
+  bench_dns --samples 3 --microseconds
+)
+
 do_optimize() {
   local ENAME result=0; ENAME=$(engine_name)
   clear_screen; step "Reoptimizar Unbound + $ENAME"
@@ -4146,19 +4329,20 @@ panel() {
 COMMAND="${1:-panel}"
 case "$COMMAND" in
   -v|--version) echo "nexo-dns $NEXO_VERSION"; exit 0 ;;
-  -h|--help)    sed -n '2,31p' "$0"; exit 0 ;;
+  -h|--help)    sed -n '2,32p' "$0"; exit 0 ;;
   banner)       load_banner_engine || exit 1; splash; exit 0 ;;
   bench)        load_conf; shift; bench_dns "$@"; exit $? ;;
   optimize)     parse_optimize_args "${@:2}" || exit $? ;;
+  perf)         parse_perf_args "${@:2}" || exit $? ;;
   install|install-menu|status|health|audit|security|firewall|engine|panel) ;;
-  *) err "Orden desconocida: $COMMAND"; sed -n '2,31p' "$0"; exit 1 ;;
+  *) err "Orden desconocida: $COMMAND"; sed -n '2,32p' "$0"; exit 1 ;;
 esac
 
 require_root "$COMMAND"
 case "$COMMAND" in
   # `engine` para y arranca servicios y reescribe la config: toma el bloqueo
   # igual que los demás, para que no se cruce con una instalación en curso.
-  install|install-menu|optimize|firewall|engine|panel) acquire_lock ;;
+  install|install-menu|optimize|perf|firewall|engine|panel) acquire_lock ;;
 esac
 if [[ "$COMMAND" == install-menu ]]; then
   install_menu_shortcuts
@@ -4173,6 +4357,7 @@ case "$COMMAND" in
   status)   show_status ;;
   health)   health_check ;;
   audit)    security_audit ;;
+  perf)     pihole_perf_diagnostic "$PERF_SECONDS" ;;
   optimize) do_optimize ;;
   security) show_exposure ;;
   firewall) install_firewall ;;

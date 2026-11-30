@@ -294,6 +294,7 @@ Sin abrir el panel, útiles para cron o scripts:
 | `sudo bash nexo-dns.sh install-menu` | Crea o actualiza el acceso al panel |
 | `sudo bash nexo-dns.sh status` | Estado de servicios, caché y recursos |
 | `sudo bash nexo-dns.sh health` | Chequeo con consultas reales |
+| `sudo bash nexo-dns.sh perf` | Diagnóstico temporal de rendimiento de Pi-hole |
 | `bash nexo-dns.sh bench --json` | Medición DNS por capa y fase |
 | `sudo bash nexo-dns.sh optimize` | Reaplica la optimización de Unbound |
 | `sudo bash nexo-dns.sh security` | Qué tienes expuesto a internet |
@@ -422,6 +423,24 @@ configurada. Si el socket de control no está accesible, no está disponible el
 comando o la respuesta no se reconoce, aparece «no se pudo comprobar».
 El estado de la zona no sustituye las pruebas de resolución y DNSSEC de
 `health` ni cambia por sí solo su código de salida.
+
+## Diagnosticar el rendimiento de Pi-hole
+
+```bash
+sudo bash nexo-dns.sh perf
+```
+
+`perf` captura una ventana completa de cinco minutos de Pi-hole. Puede tardar
+entre cinco y diez minutos: si las métricas estaban apagadas, descarta primero
+el corte parcial que FTL puede emitir al activarlas. Conserva el valor anterior
+y lo restaura al salir, también ante un error o una interrupción. Después
+muestra aciertos y fallos de caché, rutas de bloqueo que superaron 1 ms y una
+medición separada del filtro y de Unbound.
+
+No reinicia servicios, no vacía la caché y no cambia listas, firewall, puertos
+ni ajustes de Unbound. Si el registro rota, está incompleto o no tiene métricas
+válidas, informa que la evidencia es insuficiente y no recomienda cambios. El
+comando solo aplica cuando Pi-hole es el motor activo.
 
 ## Medir latencia DNS
 

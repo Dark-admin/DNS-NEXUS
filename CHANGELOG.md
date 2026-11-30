@@ -1,5 +1,11 @@
 # Cambios
 
+## Sin publicar
+
+- Añade `perf`, un diagnóstico temporal de cinco minutos para Pi-hole FTL que
+  informa caché, rutas de bloqueo lentas y latencia por capa. Conserva y
+  restaura `debug.performance`, no reinicia servicios ni aplica ajustes.
+
 ## 4.6
 
 - Instala accesos seguros `sudo menu` y `sudo menú` sin reemplazar programas
