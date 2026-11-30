@@ -102,19 +102,19 @@ También puedes abrir una copia del script directamente:
 sudo bash nexo-dns.sh
 ```
 
-### Actualizar a 4.6
+### Actualizar a 4.7
 
-Extrae `nexo-dns-4.6.zip` junto al script actual y coloca el manifiesto
-`SHA256SUMS-v4.6.txt` en la misma carpeta que el ZIP. Usa el bloque desde esa
+Extrae `nexo-dns-4.7.zip` junto al script actual y coloca el manifiesto
+`SHA256SUMS-v4.7.txt` en la misma carpeta que el ZIP. Usa el bloque desde esa
 carpeta. Cada comprobación debe terminar bien antes de reemplazar el script.
 
 ```bash
 (
   set -e
-  release=./nexo-dns-4.6
-  (cd "$release" && sha256sum --strict -c ../SHA256SUMS-v4.6.txt)
+  release=./nexo-dns-4.7
+  (cd "$release" && sha256sum --strict -c ../SHA256SUMS-v4.7.txt)
   bash -n "$release/nexo-dns.sh"
-  test "$(bash "$release/nexo-dns.sh" --version)" = 'nexo-dns 4.6'
+  test "$(bash "$release/nexo-dns.sh" --version)" = 'nexo-dns 4.7'
   backup=$(mktemp ./nexo-dns.sh.bak.XXXXXX)
   cp -p -- nexo-dns.sh "$backup"
   swap=$(mktemp ./.nexo-dns.sh.XXXXXX)
@@ -133,7 +133,7 @@ Revisa las redes de confianza antes de aplicar: un cliente de otra subred
 necesita una entrada explícita en `/etc/nexo-dns-trusted.conf`. Tras aplicar,
 prueba desde un cliente permitido y uno no permitido; comprueba también la
 carga después de reiniciar. No hace falta repetir `install` para actualizar
-el panel o el firewall. Consulta [los cambios de 4.6](CHANGELOG.md).
+el panel o el firewall. Consulta [los cambios de 4.7](CHANGELOG.md).
 
 ## El panel
 
@@ -151,7 +151,7 @@ el panel o el firewall. Consulta [los cambios de 4.6](CHANGELOG.md).
   │          ********+          +%%%+            │
   │            +***+                             │
   │        Pi-hole • Unbound • Tailscale         │
-  │                nexo-dns v4.6                 │
+  │                nexo-dns v4.7                 │
   │        Privado • filtrado • recursivo        │
   ├──────────────────────────────────────────────┤
   │ ● Pi-hole :53    ● Unbound :5335             │

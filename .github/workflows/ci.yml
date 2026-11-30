@@ -28,8 +28,8 @@ jobs:
           NO_COLOR=1 TERM=xterm NEXO_ENGINE=adguard NEXO_LOGO=mini bash nexo-dns.sh banner > /tmp/banner-adguard.txt
           grep -q "Pi-hole.*Unbound.*Tailscale" /tmp/banner-pihole.txt
           grep -q "AdGuard Home.*Unbound.*Tailscale" /tmp/banner-adguard.txt
-          grep -q "nexo-dns v4.6" /tmp/banner-adguard.txt
-          test "$(bash nexo-dns.sh --version)" = "nexo-dns 4.6"
+          grep -q "nexo-dns v4.7" /tmp/banner-adguard.txt
+          test "$(bash nexo-dns.sh --version)" = "nexo-dns 4.7"
       - name: Abrir el panel instalado con sudo en un terminal
         run: |
           expected_version=$(bash nexo-dns.sh --version)

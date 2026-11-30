@@ -1,6 +1,6 @@
 # Cambios
 
-## Sin publicar
+## 4.7
 
 - Añade `perf`, un diagnóstico temporal de cinco minutos para Pi-hole FTL que
   informa caché, rutas de bloqueo lentas y latencia por capa. Conserva y
