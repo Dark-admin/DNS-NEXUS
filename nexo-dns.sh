@@ -32,6 +32,7 @@
 #  en consecuencia los consejos y las comprobaciones de seguridad: en una VPS
 #  el riesgo no es quedarse sin internet, es dejar un resolver DNS abierto.
 #
+# NEXO_STATUS_JSON=1
 set -uo pipefail
 
 # Los bordes del cuadro se calculan con ${#cadena}. Sin una locale UTF-8, bash
@@ -3163,9 +3164,9 @@ status_json() {
   for service in unbound pihole-FTL "$AGH_SVC" tailscaled; do
     services+=("$service" "$(status_service_state "$service")")
   done
-  unbound=$(status_dns_sample google.com "$UNBOUND_PORT" +time=3)
-  filter=$(status_dns_sample google.com "$PIHOLE_PORT" +time=3)
-  block=$(status_dns_sample doubleclick.net "$PIHOLE_PORT")
+  unbound=$(status_dns_sample google.com "$UNBOUND_PORT" -r +time=2 +tries=1)
+  filter=$(status_dns_sample google.com "$PIHOLE_PORT" -r +time=2 +tries=1)
+  block=$(status_dns_sample doubleclick.net "$PIHOLE_PORT" -r +time=1 +tries=1)
   python3 - "$ENGINE" "$LISTEN_IP" "$PIHOLE_PORT" "$UNBOUND_PORT" "$WEB_PORT" \
     "$filter" "$unbound" "$block" "${services[@]}" <<'PY'
 import json

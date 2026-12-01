@@ -36,6 +36,7 @@ from datetime import datetime, timedelta, timezone
 # --- Utilidades de sistema ---
 SUDO = [] if getattr(os, "geteuid", lambda: 1)() == 0 else ["sudo", "-n"]
 
+NEXO_MENU = "/usr/local/bin/menu"
 NEXO_CONF = "/etc/nexo-dns.conf"
 UNBOUND_CONF = "/etc/unbound/unbound.conf.d/pi-hole.conf"
 AGH_DIR = "/opt/AdGuardHome"
@@ -67,12 +68,12 @@ def engine():
     return "adguard" if os.path.isfile(AGH_YAML) else "pihole"
 
 
-def engine_label():
-    return "AdGuard Home" if engine() == "adguard" else "Pi-hole FTL"
+def engine_label(active_engine=None):
+    return "AdGuard Home" if (active_engine or engine()) == "adguard" else "Pi-hole FTL"
 
 
-def engine_svc():
-    return "AdGuardHome" if engine() == "adguard" else "pihole-FTL"
+def engine_svc(active_engine=None):
+    return "AdGuardHome" if (active_engine or engine()) == "adguard" else "pihole-FTL"
 
 
 def agh_dns_options():
@@ -128,8 +129,8 @@ def agh_dns_options():
     return options if seen_dns else None
 
 
-def verify_upstream(uport):
-    if engine() != "adguard":
+def verify_upstream(uport, active_engine=None):
+    if (active_engine or engine()) != "adguard":
         # El entorno del daemon puede prevalecer sobre el TOML y la CLI local.
         pid = run(SUDO + ["systemctl", "show", "-p", "MainPID", "--value", "pihole-FTL"])
         if pid.isascii() and pid.isdigit() and int(pid) > 0:
@@ -183,12 +184,65 @@ def run(cmd):
     """Ejecuta una orden sin pasarla por un intérprete de shell."""
     try:
         out = subprocess.run(
-            cmd, shell=False, capture_output=True, text=True, timeout=10,
+            cmd, shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
             check=False,
         )
         return out.stdout.strip() if out.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return ""
+
+
+def menu_supports_status_json():
+    """Solo ejecuta el comando instalado por Nexo en una ruta administrada por root."""
+    try:
+        info = os.lstat(NEXO_MENU)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            return False
+        if not info.st_mode & stat.S_IXUSR:
+            return False
+        parent = os.path.dirname(NEXO_MENU)
+        while parent != os.path.dirname(parent):
+            info = os.lstat(parent)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                return False
+            parent = os.path.dirname(parent)
+        with open(NEXO_MENU, "rb") as source:
+            header = source.read(4096).splitlines()
+    except OSError:
+        return False
+    return (header[1:2] == ["# Gestionado por Nexo DNS como comando de menú.".encode("utf-8")]
+            and b"# NEXO_STATUS_JSON=1" in header)
+
+
+def read_nexo_status():
+    if not menu_supports_status_json():
+        return None
+    raw = run(SUDO + [NEXO_MENU, "status", "--json"])
+    if not raw or len(raw) > 16384:
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or type(data.get("schema_version")) is not int or data["schema_version"] != 1:
+        return None
+    active_engine = data.get("engine")
+    if active_engine not in ("pihole", "adguard"):
+        return None
+    ports, services, resolution = (data.get(key) for key in ("ports", "services", "resolution"))
+    if not all(isinstance(item, dict) for item in (ports, services, resolution)):
+        return None
+    for role in ("filter_dns", "unbound"):
+        port = ports.get(role)
+        if type(port) is not int or not 1 <= port <= 65535:
+            return None
+        if role not in resolution or (resolution[role] is not None and not isinstance(resolution[role], str)):
+            return None
+    for service in (engine_svc(active_engine), "unbound"):
+        if services.get(service) not in ("active", "inactive", "not_installed"):
+            return None
+    return data
+
 
 def service_active(name):
     return run(SUDO + ["systemctl", "is-active", name]).strip() == "active"
@@ -210,6 +264,15 @@ def pihole_port():
     port = conf_value("PIHOLE_PORT")
     return port if port.isdigit() else "53"
 
+
+def public_ipv4(value):
+    try:
+        ip = ipaddress.IPv4Address(value)
+    except ValueError:
+        return ""
+    return str(ip) if ip.is_global and not ip.is_multicast else ""
+
+
 def dns_reply(name, server, port, *flags):
     cmd = ["dig", "-r", "+noall", "+comments", "+answer", "+time=2",
            "+tries=1", "-q", name, "-t", "A", "@{}".format(server), *flags]
@@ -221,13 +284,9 @@ def dns_reply(name, server, port, *flags):
     address = ""
     if status and status[1] == "NOERROR":
         for answer in re.finditer(r"^\S+\s+\d+\s+IN\s+A\s+([\d.]+)\s*$", output, re.M):
-            try:
-                ip = ipaddress.IPv4Address(answer[1])
-                if ip.is_global and not ip.is_multicast:
-                    address = answer[1]
-                    break
-            except ValueError:
-                pass
+            address = public_ipv4(answer[1])
+            if address:
+                break
     return status[1] if status else None, flags_line[1].split() if flags_line else [], address
 
 
@@ -253,10 +312,10 @@ def verify_dnssec(uport):
                                 "+dnssec", "+cdflag")
     return True if unchecked else None
 
-def count_gravity():
+def count_gravity(active_engine=None):
     """Dominios bloqueados. Pi-hole los tiene en gravity; AdGuard hay que
     contarlos en los ficheros de filtros que se descarga."""
-    if engine() == "adguard":
+    if (active_engine or engine()) == "adguard":
         total = 0
         try:
             d = os.path.join(AGH_DIR, "data", "filters")
@@ -277,8 +336,8 @@ def count_gravity():
         "SELECT COUNT(*) FROM gravity;",
     ]).strip() or "0"
 
-def list_adlists():
-    if engine() == "adguard":
+def list_adlists(active_engine=None):
+    if (active_engine or engine()) == "adguard":
         filters = []
         entry = None
         in_filters = False
@@ -395,10 +454,10 @@ def agh_client_count():
         return "?"
     return "{}{}".format(len(ips), "+" if incomplete else "")
 
-def clients_24h():
+def clients_24h(active_engine=None):
     """Cuantos clientes usan de verdad este DNS. Si son muy pocos, casi seguro
     el router sigue repartiendo su propio DNS y esto esta de adorno."""
-    if engine() == "adguard":
+    if (active_engine or engine()) == "adguard":
         return agh_client_count()
     sql = ("SELECT COUNT(DISTINCT client) FROM query_storage "
            "WHERE timestamp > strftime('%s','now','-1 day');")
@@ -407,9 +466,10 @@ def clients_24h():
     ]).strip()
     return n if n.isdigit() else "?"
 
-def verify():
-    uport = unbound_port()
-    pport = pihole_port()
+def verify(active_engine=None, pport=None, uport=None):
+    active_engine = active_engine or engine()
+    uport = uport or unbound_port()
+    pport = pport or pihole_port()
     # root.hints puede venir del paquete dns-root-data o descargarse aparte
     hints_ok = any(
         os.path.isfile(p) and os.path.getsize(p) > 0
@@ -421,12 +481,12 @@ def verify():
     tcp_ports = {port for protocol, _, port, _ in sockets if protocol == "tcp"}
     udp_ports = {port for protocol, _, port, _ in sockets if protocol == "udp"}
     listening_ports = tcp_ports & udp_ports
-    filtro = "AdGuard" if engine() == "adguard" else "Pi-hole"
+    filtro = "AdGuard" if active_engine == "adguard" else "Pi-hole"
     return {
         "Puerto {} ({})".format(pport, filtro): pport in listening_ports,
         "Puerto {} (Unbound)".format(uport): uport in listening_ports,
         "Unbound solo en localhost": verify_unbound_listening(uport, sockets),
-        "Upstream = Unbound": verify_upstream(uport),
+        "Upstream = Unbound": verify_upstream(uport, active_engine),
         "DNSSEC rechaza firmas rotas": verify_dnssec(uport),
         "Root hints": hints_ok,
     }
@@ -445,18 +505,34 @@ def restart():
 
 # --- Recoleccion de datos ---
 def collect():
+    status = read_nexo_status()
+    if status is not None:
+        active_engine = status["engine"]
+        pport = str(status["ports"]["filter_dns"])
+        uport = str(status["ports"]["unbound"])
+        filter_active = status["services"][engine_svc(active_engine)] == "active"
+        unbound_active = status["services"]["unbound"] == "active"
+        dns_filter = public_ipv4(status["resolution"]["filter_dns"])
+        dns_unbound = public_ipv4(status["resolution"]["unbound"])
+    else:
+        active_engine = engine()
+        pport, uport = pihole_port(), unbound_port()
+        filter_active = service_active(engine_svc(active_engine))
+        unbound_active = service_active("unbound")
+        dns_filter = dig_test("127.0.0.1", pport)
+        dns_unbound = dig_test("127.0.0.1", uport)
     return {
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "engine": engine(),
-        "engine_label": engine_label(),
-        "pihole": service_active(engine_svc()),
-        "unbound": service_active("unbound"),
-        "dns_pihole": dig_test("127.0.0.1", pihole_port()),
-        "dns_unbound": dig_test("127.0.0.1", unbound_port()),
-        "gravity": count_gravity(),
-        "clients": clients_24h(),
-        "adlists": list_adlists(),
-        "verify": verify(),
+        "engine": active_engine,
+        "engine_label": engine_label(active_engine),
+        "pihole": filter_active,
+        "unbound": unbound_active,
+        "dns_pihole": dns_filter,
+        "dns_unbound": dns_unbound,
+        "gravity": count_gravity(active_engine),
+        "clients": clients_24h(active_engine),
+        "adlists": list_adlists(active_engine),
+        "verify": verify(active_engine, pport, uport),
     }
 
 # --- HTML / CSS ---

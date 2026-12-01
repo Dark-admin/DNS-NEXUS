@@ -655,6 +655,11 @@ autoridad exacta, por ejemplo `--allowed-host panel.example:8443`. El panel
 comparte un estado reciente entre visitas para evitar repetir las mismas
 consultas a servicios, listas e historial por cada navegador.
 
+Con el menú actualizado, el panel usa `status --json` para obtener el motor
+activo, los puertos, el estado de los servicios y las muestras DNS en una sola
+lectura. Ante un menú antiguo, un error de permisos o una salida incompatible,
+el panel obtiene esos datos mediante las comprobaciones locales.
+
 Basic Auth autentica, pero no cifra el tráfico. Para administrarlo desde fuera
 de la máquina, puedes conservar la escucha local y usar un túnel SSH:
 

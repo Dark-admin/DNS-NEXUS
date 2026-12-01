@@ -10,6 +10,84 @@ import dashboard
 
 
 class DashboardSecurityTests(unittest.TestCase):
+    def test_collect_uses_one_shared_snapshot_for_services_and_ports(self):
+        payload = {
+            "schema_version": 1,
+            "engine": "adguard",
+            "ports": {"filter_dns": 5354, "unbound": 5336, "web": 8081},
+            "services": {"AdGuardHome": "active", "unbound": "inactive"},
+            "resolution": {"filter_dns": "9.9.9.9", "unbound": "0.0.0.0"},
+        }
+        with mock.patch.object(dashboard, "menu_supports_status_json", return_value=True), \
+                mock.patch.object(dashboard, "run", return_value=json.dumps(payload)) as run, \
+                mock.patch.object(dashboard, "engine", side_effect=AssertionError("consulta duplicada")), \
+                mock.patch.object(dashboard, "service_active") as service_active, \
+                mock.patch.object(dashboard, "dig_test") as dig_test, \
+                mock.patch.object(dashboard, "count_gravity", return_value="80") as gravity, \
+                mock.patch.object(dashboard, "clients_24h", return_value="4") as clients, \
+                mock.patch.object(dashboard, "list_adlists", return_value=[]) as adlists, \
+                mock.patch.object(dashboard, "verify", return_value={}) as verify:
+            data = dashboard.collect()
+        run.assert_called_once_with(dashboard.SUDO + [dashboard.NEXO_MENU, "status", "--json"])
+        service_active.assert_not_called()
+        dig_test.assert_not_called()
+        gravity.assert_called_once_with("adguard")
+        clients.assert_called_once_with("adguard")
+        adlists.assert_called_once_with("adguard")
+        verify.assert_called_once_with("adguard", "5354", "5336")
+        self.assertEqual(data["engine"], "adguard")
+        self.assertTrue(data["pihole"])
+        self.assertFalse(data["unbound"])
+        self.assertEqual(data["dns_pihole"], "9.9.9.9")
+        self.assertEqual(data["dns_unbound"], "")
+
+    def test_collect_falls_back_if_menu_json_is_unavailable_or_invalid(self):
+        for available, output in ((False, ""), (True, ""), (True, "{broken"),
+                                  (True, '{"schema_version": 2}'),
+                                  (True, '{"schema_version": 1, "engine": "adguard"}')):
+            with self.subTest(available=available, output=output), \
+                    mock.patch.object(dashboard, "menu_supports_status_json", return_value=available), \
+                    mock.patch.object(dashboard, "run", return_value=output) as run, \
+                    mock.patch.object(dashboard, "engine", return_value="pihole"), \
+                    mock.patch.object(dashboard, "pihole_port", return_value="53"), \
+                    mock.patch.object(dashboard, "unbound_port", return_value="5335"), \
+                    mock.patch.object(dashboard, "service_active", side_effect=[True, True]) as active, \
+                    mock.patch.object(dashboard, "dig_test", return_value="9.9.9.9") as dig, \
+                    mock.patch.object(dashboard, "count_gravity"), \
+                    mock.patch.object(dashboard, "clients_24h"), \
+                    mock.patch.object(dashboard, "list_adlists"), \
+                    mock.patch.object(dashboard, "verify", return_value={}) as verify:
+                data = dashboard.collect()
+                self.assertEqual(data["engine"], "pihole")
+                self.assertTrue(data["unbound"])
+                self.assertEqual(active.call_args_list, [mock.call("pihole-FTL"), mock.call("unbound")])
+                self.assertEqual(dig.call_args_list, [mock.call("127.0.0.1", "53"),
+                                                     mock.call("127.0.0.1", "5335")])
+                self.assertEqual(run.call_count, int(available))
+                verify.assert_called_once_with("pihole", "53", "5335")
+
+    def test_shared_snapshot_rejects_unmanaged_or_writable_menu(self):
+        trusted = mock.Mock(st_uid=0, st_mode=dashboard.stat.S_IFREG | 0o755)
+        secure_dir = mock.Mock(st_uid=0, st_mode=dashboard.stat.S_IFDIR | 0o755)
+        marker = b"#!/usr/bin/env bash\n# Gestionado por Nexo DNS como comando de men\xc3\xba.\n# NEXO_STATUS_JSON=1\n"
+        for info, content, supported in (
+                (trusted, marker, True),
+                (trusted, marker.replace(b"NEXO_STATUS_JSON=1", b""), False),
+                (trusted, b"#!/usr/bin/env bash\n# otro programa\n# NEXO_STATUS_JSON=1\n", False),
+                (mock.Mock(st_uid=0, st_mode=dashboard.stat.S_IFREG | 0o775), marker, False),
+                (mock.Mock(st_uid=1000, st_mode=trusted.st_mode), marker, False),
+                (mock.Mock(st_uid=0, st_mode=dashboard.stat.S_IFLNK | 0o777), marker, False)):
+            with self.subTest(info=info, content=content), \
+                    mock.patch.object(dashboard.os, "lstat",
+                                      side_effect=lambda path: info if path == dashboard.NEXO_MENU else secure_dir), \
+                    mock.patch("builtins.open", mock.mock_open(read_data=content)):
+                self.assertIs(dashboard.menu_supports_status_json(), supported)
+        secure_dir.st_mode |= 0o020
+        with mock.patch.object(dashboard.os, "lstat",
+                               side_effect=lambda path: trusted if path == dashboard.NEXO_MENU else secure_dir), \
+                mock.patch("builtins.open", mock.mock_open(read_data=marker)):
+            self.assertFalse(dashboard.menu_supports_status_json())
+
     def test_adguard_lists_keep_each_name_with_its_url(self):
         yaml = """filters:
 - enabled: true
