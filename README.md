@@ -510,6 +510,18 @@ tailnet como nameserver global y marca *Override local DNS*. Ten en cuenta que
 eso hace que tus equipos dependan de esa máquina **siempre**, también con datos
 móviles: si se apaga, se quedan sin DNS en cualquier sitio.
 
+## Diagnósticos en JSON
+
+`sudo menú status --json` devuelve el motor activo, los puertos, el estado
+de cada servicio y las muestras de resolución. Una muestra sin respuesta
+aparece como `null`.
+
+`sudo menú audit --json` devuelve comprobaciones con identificadores estables
+en `checks` y los totales en `summary`. Cuando emite el JSON, devuelve el
+código 0 si no hubo fallos o 1 si detectó un fallo. Ambas salidas requieren
+`python3` e incluyen `schema_version: 1`. Los comandos sin `--json`
+conservan la salida de texto.
+
 ## Seguridad al aplicar cambios
 
 Todo cambio sigue el mismo patrón:
