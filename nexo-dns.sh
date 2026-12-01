@@ -12,9 +12,9 @@
 #     sudo bash nexo-dns.sh               → panel desde esta copia
 #     sudo bash nexo-dns.sh install      → instalación completa
 #     sudo bash nexo-dns.sh install-menu → instalar o actualizar solo el acceso
-#     sudo bash nexo-dns.sh status       → estado
+#     sudo bash nexo-dns.sh status [--json] → estado
 #     sudo bash nexo-dns.sh health       → chequeo con pruebas reales
-#     sudo bash nexo-dns.sh audit        → auditoría de seguridad sin cambios
+#     sudo bash nexo-dns.sh audit [--json]  → auditoría de seguridad sin cambios
 #     sudo bash nexo-dns.sh perf         → diagnóstico temporal de Pi-hole
 #     sudo bash nexo-dns.sh optimize     → reaplica la optimización
 #     bash nexo-dns.sh bench --json      → mide latencia del filtro y Unbound
@@ -3144,6 +3144,47 @@ show_root_zone_status() {
   printf '    Zona raíz local: %s\n' "$status"
 }
 
+status_service_state() {
+  if systemctl is-active --quiet "$1" 2>/dev/null; then printf active
+  elif systemctl cat "$1" >/dev/null 2>&1; then printf inactive
+  else printf not_installed; fi
+}
+
+status_dns_sample() {
+  local name="$1" port="$2"
+  shift 2
+  dig_short "$@" "$name" @127.0.0.1 -p "$port" || :
+}
+
+status_json() {
+  need python3 || { err "status --json necesita python3" >&2; return 2; }
+  local service filter unbound block
+  local -a services=()
+  for service in unbound pihole-FTL "$AGH_SVC" tailscaled; do
+    services+=("$service" "$(status_service_state "$service")")
+  done
+  unbound=$(status_dns_sample google.com "$UNBOUND_PORT" +time=3)
+  filter=$(status_dns_sample google.com "$PIHOLE_PORT" +time=3)
+  block=$(status_dns_sample doubleclick.net "$PIHOLE_PORT")
+  python3 - "$ENGINE" "$LISTEN_IP" "$PIHOLE_PORT" "$UNBOUND_PORT" "$WEB_PORT" \
+    "$filter" "$unbound" "$block" "${services[@]}" <<'PY'
+import json
+import sys
+
+engine, ip, dns_port, unbound_port, web_port, filtered, unbound, block = sys.argv[1:9]
+services = sys.argv[9:]
+print(json.dumps({
+    "schema_version": 1,
+    "engine": engine,
+    "listen_ip": ip or None,
+    "ports": {"filter_dns": int(dns_port), "unbound": int(unbound_port), "web": int(web_port)},
+    "services": dict(zip(services[::2], services[1::2])),
+    "resolution": {"filter_dns": filtered or None, "unbound": unbound or None,
+                   "block_probe": block or None},
+}))
+PY
+}
+
 show_status() {
   clear_screen; step "Estado"
   detect_os; detect_hw; detect_platform
@@ -3166,16 +3207,18 @@ show_status() {
       "$AGH_SVC")  col="$AG"  ;;
       *)           col="$TS"  ;;
     esac
-    if systemctl is-active --quiet "$s" 2>/dev/null; then echo "  ${GRN}${DOT}${NC} ${col}${s}${NC}"
-    elif systemctl cat "$s" >/dev/null 2>&1;        then echo "  ${RED}${DOT}${NC} ${col}${s}${NC} (parado)"
-    else echo "  ${DIM}${DOT} $s (no instalado)${NC}"; fi
+    case "$(status_service_state "$s")" in
+      active) echo "  ${GRN}${DOT}${NC} ${col}${s}${NC}" ;;
+      inactive) echo "  ${RED}${DOT}${NC} ${col}${s}${NC} (parado)" ;;
+      *) echo "  ${DIM}${DOT} $s (no instalado)${NC}" ;;
+    esac
   done
   echo
   echo "  ${BLD}Resolución${NC}"
   local r1 r2 bl
-  r2=$(dig_short +time=3 google.com @127.0.0.1 -p "$UNBOUND_PORT")
-  r1=$(dig_short +time=3 google.com @127.0.0.1 -p "$PIHOLE_PORT")
-  bl=$(dig_short doubleclick.net @127.0.0.1 -p "$PIHOLE_PORT")
+  r2=$(status_dns_sample google.com "$UNBOUND_PORT" +time=3)
+  r1=$(status_dns_sample google.com "$PIHOLE_PORT" +time=3)
+  bl=$(status_dns_sample doubleclick.net "$PIHOLE_PORT")
   echo "    ${UB}Unbound${NC} :$UNBOUND_PORT → ${r2:-${RED}sin respuesta${NC}}"
   echo "    ${EC}${EN}${NC} :$PIHOLE_PORT → ${r1:-${RED}sin respuesta${NC}}"
   echo "    ${PHD}Bloqueo${NC}       → ${bl:-(vacío)}"
@@ -3767,74 +3810,111 @@ backups_menu() {
 }
 
 # ═══════════════════════════════════════════════════════════ SEGURIDAD ═════════
+# Comparte resultados y contadores entre la salida humana y el contrato JSON.
+audit_record() {
+  local id="$1" state="$2" message="$3"
+  case "$state" in
+    fail) failures=$((failures+1)) ;;
+    warn) warnings=$((warnings+1)) ;;
+  esac
+  if [[ "$format" == --json ]]; then
+    records+=("$id" "$state" "$message")
+  elif [[ "${4:-}" != quiet ]]; then
+    case "$state" in
+      pass) ok "$message" ;;
+      fail) err "$message" ;;
+      warn) warn "$message" ;;
+      *) info "$message" ;;
+    esac
+  fi
+}
+
 security_audit() {
-  step "Auditoría de seguridad (solo lectura)"
+  local format="${1:-text}"
   local failures=0 warnings=0 value service sockets
+  local -a records=()
+  if [[ "$format" == --json ]]; then
+    need python3 || { err "audit --json necesita python3" >&2; return 2; }
+  else
+    step "Auditoría de seguridad (solo lectura)"
+  fi
   service=$(engine_svc)
   if systemctl is-active --quiet unbound && systemctl is-active --quiet "$service"; then
-    ok "Servicios DNS activos"
-  else err "Algún servicio DNS no está activo"; failures=$((failures+1)); fi
+    audit_record dns_services pass "Servicios DNS activos"
+  else audit_record dns_services fail "Algún servicio DNS no está activo"; fi
   if dns_healthy "$PIHOLE_PORT" && dns_healthy "$UNBOUND_PORT"; then
-    ok "Filtro y Unbound responden con registros válidos"
-  else err "Resolución DNS fallida"; failures=$((failures+1)); fi
+    audit_record dns_resolution pass "Filtro y Unbound responden con registros válidos"
+  else audit_record dns_resolution fail "Resolución DNS fallida"; fi
   local configured automatic outside
   configured=$(unbound-checkconf -o interface 2>/dev/null) || configured=""
   automatic=$(unbound-checkconf -o interface-automatic 2>/dev/null) || automatic=""
   outside=$(awk '{for(i=1;i<=NF;i++) if ($i !~ /^(127[.]0[.]0[.]1|::1)(@[0-9]+)?$/) print $i}' <<<"$configured")
   if [[ "$automatic" == yes ]]; then
-    err "Unbound tiene interface-automatic activo (escucha UDP fuera de loopback)"
-    failures=$((failures+1))
+    audit_record unbound_config fail "Unbound tiene interface-automatic activo (escucha UDP fuera de loopback)"
   elif [[ -n "$outside" ]]; then
-    err "Unbound tiene interfaces fuera de loopback: $(paste -sd, <<<"$outside")"
-    failures=$((failures+1))
+    audit_record unbound_config fail "Unbound tiene interfaces fuera de loopback: $(paste -sd, <<<"$outside")"
   elif [[ -z "$configured" || "$automatic" != no ]]; then
-    warn "Configuración de escucha de Unbound sin verificar"
-    warnings=$((warnings+1))
+    audit_record unbound_config warn "Configuración de escucha de Unbound sin verificar"
+  else
+    audit_record unbound_config pass "Configuración de Unbound limitada a loopback" quiet
   fi
   sockets=$(ss -tulpnH 2>/dev/null) || sockets=""
   sockets=$(awk '$0 ~ /"unbound",pid=/ && $1 ~ /^(tcp|udp)$/ {print $1, $5}' <<<"$sockets")
-  outside=$(awk '$2 !~ /^(127[.]0[.]0[.]1|\[::1\]|::1):[0-9]+$/ {print $1 " " $2}' <<<"$sockets")
+  outside=$(awk 'NF >= 2 && $2 !~ /^(127[.]0[.]0[.]1|\[::1\]|::1):[0-9]+$/ {print $1 " " $2}' <<<"$sockets")
   if [[ -n "$outside" ]]; then
-    err "Sockets de Unbound fuera de loopback: $(paste -sd, <<<"$outside")"
-    failures=$((failures+1))
+    audit_record unbound_sockets fail "Sockets de Unbound fuera de loopback: $(paste -sd, <<<"$outside")"
   elif ! grep -q '^tcp ' <<<"$sockets" || ! grep -q '^udp ' <<<"$sockets"; then
-    warn "Escucha efectiva de Unbound sin verificar en TCP y UDP"
-    warnings=$((warnings+1))
+    audit_record unbound_sockets warn "Escucha efectiva de Unbound sin verificar en TCP y UDP"
   else
-    ok "Sockets TCP y UDP de Unbound limitados a loopback"
+    audit_record unbound_sockets pass "Sockets TCP y UDP de Unbound limitados a loopback"
   fi
   if fw_active; then
-    ok "Tabla de firewall propia cargada"
-    if systemctl is-enabled --quiet nexo-dns-firewall.service; then ok "Carga al arrancar habilitada"
-    else warn "El firewall no está habilitado al arrancar"; warnings=$((warnings+1)); fi
+    audit_record firewall_loaded pass "Tabla de firewall propia cargada"
+    if systemctl is-enabled --quiet nexo-dns-firewall.service; then
+      audit_record firewall_startup pass "Carga al arrancar habilitada"
+    else audit_record firewall_startup warn "El firewall no está habilitado al arrancar"; fi
     local drift_fw rc_fw
     drift_fw=$(fw_trust_drift); rc_fw=$?
     case "$rc_fw" in
-      0) ok "Redes de confianza coinciden con las conectadas" ;;
-      1) warn "Confianza desactualizada: $drift_fw"
-         warn "Reaplica el firewall: sudo bash nexo-dns.sh firewall"
-         warnings=$((warnings+1)) ;;
-      *) info "No se pudo comparar la confianza del firewall con las redes conectadas" ;;
+      0) audit_record firewall_trust pass "Las reglas coinciden con la política de confianza" ;;
+      1) audit_record firewall_trust warn "Confianza desactualizada: $drift_fw"
+         if [[ "$format" != --json ]]; then warn "Reaplica el firewall: sudo bash nexo-dns.sh firewall"; fi ;;
+      *) audit_record firewall_trust unknown "No se pudo comparar la confianza del firewall con la política" ;;
     esac
-    warn "Presencia de tabla no demuestra cobertura: revisa HTTPS y prueba desde otra red"
-    warnings=$((warnings+1))
-  else err "No hay firewall propio de DNS cargado"; failures=$((failures+1)); fi
+    audit_record firewall_coverage warn "Presencia de tabla no demuestra cobertura: revisa HTTPS y prueba desde otra red"
+  else audit_record firewall_loaded fail "No hay firewall propio de DNS cargado"; fi
   if need sshd; then
     value=$(sshd -T 2>/dev/null) || value=""
     if grep -q '^passwordauthentication yes$' <<<"$value"; then
-      warn "SSH permite contraseñas: migra a claves probadas antes de restringirlo"; warnings=$((warnings+1))
+      audit_record ssh_password warn "SSH permite contraseñas: migra a claves probadas antes de restringirlo"
     fi
     if grep -q '^permitrootlogin yes$' <<<"$value"; then
-      warn "SSH permite acceso directo de root"; warnings=$((warnings+1))
+      audit_record ssh_root warn "SSH permite acceso directo de root"
     fi
-    [[ -n "$value" ]] || { warn "No se pudo verificar SSH"; warnings=$((warnings+1)); }
+    [[ -n "$value" ]] || audit_record ssh_config warn "No se pudo verificar SSH"
   fi
   if need apt; then
     value=$(apt list --upgradable 2>/dev/null | awk 'NR>1{n++} END{print n+0}')
-    info "Paquetes actualizables según índices locales: $value (sin actualizar ni instalar)"
+    audit_record package_updates info "Paquetes actualizables según índices locales: $value (sin actualizar ni instalar)"
   fi
-  info "No se prueban exploits ni DoS. Router, IPv6 pública y permisos Tailscale requieren verificación externa"
-  info "Resultado: $failures fallo(s), $warnings advertencia(s). No equivale a una certificación de seguridad"
+  audit_record external_checks info "No se prueban exploits ni DoS. Router, IPv6 pública y permisos Tailscale requieren verificación externa"
+  if [[ "$format" == --json ]]; then
+    python3 - "$ENGINE" "$failures" "$warnings" "${records[@]}" <<'PY' || return 2
+import json
+import sys
+
+engine, failures, warnings = sys.argv[1:4]
+records = sys.argv[4:]
+checks = {key: {"state": state, "message": message}
+          for key, state, message in zip(records[::3], records[1::3], records[2::3])}
+print(json.dumps({
+    "schema_version": 1, "engine": engine, "checks": checks,
+    "summary": {"failures": int(failures), "warnings": int(warnings)},
+}))
+PY
+  else
+    info "Resultado: $failures fallo(s), $warnings advertencia(s). No equivale a una certificación de seguridad"
+  fi
   (( failures == 0 ))
 }
 
@@ -4626,6 +4706,7 @@ panel() {
 
 # ═══════════════════════════════════════════════════════════════ MAIN ═════════
 COMMAND="${1:-panel}"
+diagnostic_json=0
 case "$COMMAND" in
   -v|--version) echo "nexo-dns $NEXO_VERSION"; exit 0 ;;
   -h|--help)    sed -n '2,32p' "$0"; exit 0 ;;
@@ -4633,11 +4714,18 @@ case "$COMMAND" in
   bench)        load_conf; shift; bench_dns "$@"; exit $? ;;
   optimize)     parse_optimize_args "${@:2}" || exit $? ;;
   perf)         parse_perf_args "${@:2}" || exit $? ;;
-  install|install-menu|status|health|audit|security|firewall|engine|panel) ;;
+  status|audit)
+    if (( $# > 1 )); then
+      if (( $# == 2 )) && [[ "$2" == --json ]]; then diagnostic_json=1
+      else err "Uso: $COMMAND [--json]" >&2; exit 2; fi
+    fi
+    ;;
+  install|install-menu|health|security|firewall|engine|panel) ;;
   *) err "Orden desconocida: $COMMAND"; sed -n '2,32p' "$0"; exit 1 ;;
 esac
 
-require_root "$COMMAND"
+if (( diagnostic_json )); then require_root "$COMMAND" --json >&2
+else require_root "$COMMAND"; fi
 case "$COMMAND" in
   # `engine` para y arranca servicios y reescribe la config: toma el bloqueo
   # igual que los demás, para que no se cruce con una instalación en curso.
@@ -4653,9 +4741,9 @@ load_conf
 
 case "$COMMAND" in
   install)  do_install ;;
-  status)   show_status ;;
+  status)   if (( diagnostic_json )); then status_json; else show_status; fi ;;
   health)   health_check ;;
-  audit)    security_audit ;;
+  audit)    if (( diagnostic_json )); then security_audit --json; else security_audit; fi ;;
   perf)     pihole_perf_diagnostic "$PERF_SECONDS" ;;
   optimize) do_optimize ;;
   security) show_exposure ;;
