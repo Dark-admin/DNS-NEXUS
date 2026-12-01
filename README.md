@@ -532,7 +532,16 @@ Las copias quedan con permisos privados (`0700`) y el script bloquea una segunda
 instancia que intente modificar la configuración al mismo tiempo. El fichero
 `/etc/nexo-dns.conf` se analiza como datos: nunca se ejecuta con `source`.
 
-Desde la opción **15** puedes restaurar cualquier copia anterior.
+Desde la opción **15** puedes seleccionar una copia y restaurar Unbound o la
+configuración del motor activo junto con los ajustes de Nexo. La restauración
+de Pi-hole necesita Python con el lector TOML `tomllib` (Python 3.11 o
+posterior) o `tomli`. En una VPS, restaurar el motor exige que el cortafuegos de
+Nexo esté activo para proteger los puertos de la copia.
+
+Se conservan las diez copias DNS más recientes marcadas por Nexo y las diez
+copias completas más recientes del cortafuegos. Las copias DNS anteriores a
+la incorporación de esta marca siguen disponibles para restaurar. Los
+directorios ajenos y los enlaces simbólicos quedan fuera de la rotación.
 
 ## El detector de "¿lo usa alguien?"
 

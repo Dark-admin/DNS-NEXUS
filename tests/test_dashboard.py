@@ -10,6 +10,47 @@ import dashboard
 
 
 class DashboardSecurityTests(unittest.TestCase):
+    def test_adguard_lists_keep_each_name_with_its_url(self):
+        yaml = """filters:
+- enabled: true
+  url: https://example.test/unnamed
+- url: https://example.test/named
+  name: Named filter
+  enabled: false
+whitelist_filters:
+- url: https://example.test/allow
+"""
+        with mock.patch.object(dashboard, "engine", return_value="adguard"), \
+                mock.patch("builtins.open", mock.mock_open(read_data=yaml)):
+            self.assertEqual(dashboard.list_adlists(), [
+                "https://example.test/unnamed|https://example.test/unnamed",
+                "Named filter|https://example.test/named",
+            ])
+
+    def test_unbound_port_prefers_actual_config_and_falls_back_to_nexo(self):
+        with tempfile.TemporaryDirectory() as directory:
+            unbound = Path(directory) / "unbound.conf"
+            nexo = Path(directory) / "nexo.conf"
+            unbound.write_text("server:\n  port: 5353\n")
+            nexo.write_text("UNBOUND_PORT = 5336  # anterior\n")
+            with mock.patch.object(dashboard, "UNBOUND_CONF", unbound), \
+                    mock.patch.object(dashboard, "NEXO_CONF", nexo):
+                self.assertEqual(dashboard.unbound_port(), "5353")
+                unbound.unlink()
+                self.assertEqual(dashboard.unbound_port(), "5336")
+
+    def test_verify_requires_both_dns_transports(self):
+        with mock.patch.object(dashboard, "pihole_port", return_value="53"), \
+                mock.patch.object(dashboard, "unbound_port", return_value="5335"), \
+                mock.patch.object(dashboard, "engine", return_value="pihole"), \
+                mock.patch.object(dashboard, "run", return_value=""), \
+                mock.patch.object(dashboard, "listening_sockets") as sockets:
+            sockets.return_value = [("tcp", "127.0.0.1", p, "") for p in ("53", "5335")]
+            sockets.return_value.append(("udp", "127.0.0.1", "5335", ""))
+            checks = dashboard.verify()
+            self.assertFalse(checks["Puerto 53 (Pi-hole)"])
+            self.assertTrue(checks["Puerto 5335 (Unbound)"])
+
     def sample_data(self):
         return {
             "timestamp": "2026-08-21 12:00:00",

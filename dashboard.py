@@ -47,10 +47,11 @@ AGH_TAIL_BYTES = 4 * 1024 * 1024
 def conf_value(key):
     """Lee una clave de /etc/nexo-dns.conf, que escribe nexo-dns.sh."""
     try:
-        with open(NEXO_CONF) as f:
+        with open(NEXO_CONF, encoding="utf-8") as f:
             for line in f:
-                if line.startswith(key + "="):
-                    return line.split("=", 1)[1].strip()
+                name, sep, value = line.split("#", 1)[0].partition("=")
+                if sep and name.strip() == key:
+                    return value.strip()
     except OSError:
         pass
     return ""
@@ -193,36 +194,21 @@ def service_active(name):
     return run(SUDO + ["systemctl", "is-active", name]).strip() == "active"
 
 def unbound_port():
-    """Puerto de Unbound. Lo escribe nexo-dns.sh; si no esta, se lee de la
-    propia config, y como ultimo recurso 5335."""
-    try:
-        with open(NEXO_CONF) as f:
-            for line in f:
-                if line.startswith("UNBOUND_PORT="):
-                    p = line.split("=", 1)[1].strip()
-                    if p.isdigit():
-                        return p
-    except Exception:
-        pass
+    """Lee primero la configuración efectiva de Unbound, igual que el TUI."""
     try:
         with open(UNBOUND_CONF, encoding="utf-8") as f:
             config = f.read()
     except OSError:
         config = ""
     m = re.search(r'^\s*port:\s*(\d+)', config, re.M)
-    return m.group(1) if m else "5335"
+    if m and re.fullmatch(r"[0-9]{1,5}", m.group(1)) and 1 <= int(m.group(1)) <= 65535:
+        return str(int(m.group(1)))
+    port = conf_value("UNBOUND_PORT")
+    return str(int(port)) if re.fullmatch(r"[0-9]{1,5}", port) and 1 <= int(port) <= 65535 else "5335"
 
 def pihole_port():
-    try:
-        with open(NEXO_CONF) as f:
-            for line in f:
-                if line.startswith("PIHOLE_PORT="):
-                    p = line.split("=", 1)[1].strip()
-                    if p.isdigit():
-                        return p
-    except Exception:
-        pass
-    return "53"
+    port = conf_value("PIHOLE_PORT")
+    return port if port.isdigit() else "53"
 
 def dns_reply(name, server, port, *flags):
     cmd = ["dig", "-r", "+noall", "+comments", "+answer", "+time=2",
@@ -293,28 +279,35 @@ def count_gravity():
 
 def list_adlists():
     if engine() == "adguard":
-        names, urls = [], []
+        filters = []
+        entry = None
+        in_filters = False
         try:
             with open(AGH_YAML, encoding="utf-8") as f:
-                inblk = False
                 for line in f:
-                    s = line.rstrip("\n")
-                    if re.match(r'^[A-Za-z_][A-Za-z0-9_]*:', s):
-                        inblk = s.startswith("filters:")
+                    if re.match(r'^[A-Za-z_][A-Za-z0-9_]*:', line):
+                        in_filters = line.startswith("filters:")
                         continue
-                    if not inblk:
+                    if not in_filters:
                         continue
-                    m = re.match(r'^\s+name:\s*(.+)$', s)
-                    if m:
-                        names.append(m.group(1).strip())
-                    m = re.match(r'^\s+url:\s*(.+)$', s)
-                    if m:
-                        urls.append(m.group(1).strip())
+                    item = re.match(r'^[ \t]*-[ \t]+(.*)$', line)
+                    if item:
+                        entry = {}
+                        filters.append(entry)
+                        line = item.group(1)
+                    field = re.match(r'^\s*(name|url|enabled):[ \t]*(.*)$', line)
+                    if entry is not None and field:
+                        key, value = field.groups()
+                        value = value.strip()
+                        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                            value = value[1:-1]
+                        entry[key] = value
         except OSError:
             return []
-        return ["{}|{}".format(n, u) for n, u in zip(names, urls)]
+        return ["{}|{}".format(row.get("name") or row["url"], row["url"])
+                for row in filters if row.get("url")]
     try:
-        sql = "SELECT COALESCE(comment, 'sin nombre') || '|' || COALESCE(address, '?') FROM adlist;"
+        sql = "SELECT COALESCE(NULLIF(comment,''), address, '?') || '|' || COALESCE(address, '?') FROM adlist;"
         raw = run(SUDO + [
             "pihole-FTL", "sqlite3", "/etc/pihole/gravity.db", sql,
         ]).strip()
@@ -425,7 +418,9 @@ def verify():
                   "/etc/unbound/root.hints")
     )
     sockets = listening_sockets()
-    listening_ports = {port for protocol, _, port, _ in sockets if protocol == "tcp"}
+    tcp_ports = {port for protocol, _, port, _ in sockets if protocol == "tcp"}
+    udp_ports = {port for protocol, _, port, _ in sockets if protocol == "udp"}
+    listening_ports = tcp_ports & udp_ports
     filtro = "AdGuard" if engine() == "adguard" else "Pi-hole"
     return {
         "Puerto {} ({})".format(pport, filtro): pport in listening_ports,

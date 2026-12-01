@@ -90,6 +90,13 @@ if install_firewall_quiet; then echo 'ERROR: reemplazó un nftables.service pers
 if fw_active; then echo 'ERROR: aplicó reglas con nftables.service personalizado'; exit 1; fi
 NATIVE_TEST=ok
 install_firewall_quiet
+fw_trust_drift
+cp "$FW_TRUST_CONF" "$task_dir/trusted.snapshot"
+printf 'IPV4=\nIPV6=\n' > "$FW_TRUST_CONF"
+drift_rc=0
+drift=$(fw_trust_drift) || drift_rc=$?
+[[ "$drift_rc" == 1 && "$drift" == *192.168.1.0/24* && "$drift" == *fd42::/64* ]]
+mv -- "$task_dir/trusted.snapshot" "$FW_TRUST_CONF"
 old_saved=$(sha256sum "$FW_NFT")
 old_live=$(nft -s list table inet nexo_dns)
 WEB_TEST='9443s'

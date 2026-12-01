@@ -1069,7 +1069,7 @@ load_banner_engine() {
         ENGINE="$value"
         break
       fi
-    done < "$CONF"
+    done < <(conf_assignments "$CONF")
   fi
   valid_engine "$ENGINE" || ENGINE=pihole
 }
@@ -1112,6 +1112,19 @@ engine_ready() {
 # ══════════════════════════════════════════════════ config persistente ═════════
 LISTEN_IP=""; PIHOLE_PORT=53; UNBOUND_PORT=5335; WEB_PORT=80
 
+conf_assignments() {
+  awk '{
+    sub(/#.*/, "")
+    if (!match($0, /^[[:space:]]*[A-Za-z_][A-Za-z_0-9]*[[:space:]]*=/)) next
+    key = substr($0, 1, RLENGTH - 1)
+    value = substr($0, RLENGTH + 1)
+    gsub(/[[:space:]]/, "", key)
+    sub(/^[[:space:]]+/, "", value)
+    sub(/[[:space:]]+$/, "", value)
+    print key "=" value
+  }' "$1"
+}
+
 load_conf() {
   # Solo se aceptan las cuatro claves que escribe save_conf. Antes se hacía
   # `source` del fichero completo: un contenido manipulado se ejecutaría como
@@ -1128,12 +1141,12 @@ load_conf() {
         # valores posibles. Un fichero manipulado no puede colar otra cosa.
         ENGINE)       valid_engine "$value" && ENGINE="$value" ;;
       esac
-    done < "$CONF"
+    done < <(conf_assignments "$CONF")
   fi
   [[ -z "$LISTEN_IP" ]] && LISTEN_IP=$(ip -4 -br addr show scope global 2>/dev/null | awk 'NR==1{sub(/\/.*/,"",$3); print $3}')
   if [[ -f "$UNBOUND_CONF" ]]; then
     local p; p=$(grep -oP '^\s*port:\s*\K[0-9]+' "$UNBOUND_CONF" 2>/dev/null | head -1)
-    [[ -n "$p" ]] && UNBOUND_PORT="$p"
+    valid_port "$p" && UNBOUND_PORT="$((10#$p))"
   fi
   detect_engine
   # PIHOLE_PORT conserva el nombre aunque el filtro sea AdGuard: es el puerto
@@ -1184,7 +1197,46 @@ backup_now() {
       return 1
     fi
   done
+  touch "$d/.nexo-dns-backup" || return 1
   echo "$d"
+}
+
+backup_dirs() {
+  [[ -d "$BACKUP_ROOT" && ! -L "$BACKUP_ROOT" ]] || return 1
+  find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %f\0' |
+    LC_ALL=C sort -z -k1,1nr -k2,2r | cut -z -d ' ' -f2-
+}
+
+backup_paths() {
+  local kind="$1" pattern marker entry dir
+  case "$kind" in
+    dns) pattern='^[0-9]{8}-[0-9]{6}[.][A-Za-z0-9]{6}$'; marker=.nexo-dns-backup ;;
+    firewall) pattern='^firewall[.][A-Za-z0-9]{8}$'; marker=complete ;;
+    *) return 1 ;;
+  esac
+  backup_dirs |
+    while IFS= read -r -d '' entry; do
+      [[ "$entry" =~ $pattern ]] || continue
+      dir="$BACKUP_ROOT/$entry"
+      [[ -f "$dir/$marker" && ! -L "$dir/$marker" ]] || continue
+      if [[ "$kind" == firewall ]]; then
+        [[ -f "$dir/rollback.nft" && ! -L "$dir/rollback.nft" ]] || continue
+      fi
+      printf '%s\n' "$entry"
+    done
+}
+
+backup_prune() {
+  local kind="$1" keep="$2" paths entry retained=1
+  paths=$(backup_paths "$kind") || return 1
+  while IFS= read -r entry; do
+    [[ -n "$entry" && "$BACKUP_ROOT/$entry" != "$keep" ]] || continue
+    if (( retained < 10 )); then
+      retained=$((retained+1))
+    else
+      rm -rf --one-file-system -- "${BACKUP_ROOT:?}/${entry:?}" || return 1
+    fi
+  done <<<"$paths"
 }
 
 # ══════════════════════════════════════════════════════════ validaciones ═══════
@@ -1695,7 +1747,11 @@ dns_transaction() (
   trap 'exit 143' TERM
   trap 'rc=$?; trap "" INT TERM; if (( rc != 0 )); then dns_rollback || :; fi; exit "$rc"' EXIT
   "$action" "$@"
-  exit "$?"
+  local rc=$?
+  if (( rc == 0 )); then
+    backup_prune dns "$txn_dir" || warn "No se pudo completar la retención de copias DNS"
+  fi
+  exit "$rc"
 )
 
 dns_restore_file() {
@@ -2573,8 +2629,57 @@ EOF
     ok "Reenvío IP activado (ip_forward=$(sysctl -n net.ipv4.ip_forward))"
   fi
 
-  # ── 4. Que Pi-hole atienda al tailnet ──
+  # ── 4. Que el filtro atienda al tailnet ──
   echo
+  if [[ "$ENGINE" == adguard ]]; then
+    check_adguard_tailnet "$tsip"
+  else
+    check_pihole_tailnet
+  fi
+
+  echo
+  info "Para usar $(engine_name) fuera de casa, en login.tailscale.com/admin/dns:"
+  echo "    · Nameserver global: ${tsip:-<IP del tailnet>}"
+  echo "    · Marca «Override local DNS»"
+  warn "Eso hace que tus equipos dependan de esta máquina SIEMPRE, también con"
+  warn "datos móviles. Si se apaga, se quedan sin DNS en cualquier sitio."
+  pause
+}
+
+check_adguard_tailnet() {
+  local tsip="$1" tsip6 hosts host raw covers=0 wildcard=0
+  tsip6=$(tailscale ip -6 2>/dev/null | head -1)
+  hosts=$(agh_block_list dns bind_hosts) || hosts=""
+  if [[ -z "$hosts" ]]; then
+    raw=$(agh_get dns bind_hosts) || raw=""
+    if [[ "$raw" == \[*\] ]]; then
+      raw=${raw:1:-1}; hosts=${raw//,/$'\n'}
+    fi
+  fi
+  while IFS= read -r host; do
+    host=${host%%[[:space:]]#*}
+    host=$(agh_scalar "$host")
+    case "$host" in
+      0.0.0.0) wildcard=1; [[ -z "$tsip" ]] || covers=1 ;;
+      ::) wildcard=1; [[ -z "$tsip6" ]] || covers=1 ;;
+      '') ;;
+      *) [[ "$host" != "$tsip" && "$host" != "$tsip6" ]] || covers=1 ;;
+    esac
+  done <<<"$hosts"
+  if (( wildcard && IS_VPS )) && ! fw_active; then
+    err "AdGuard escucha en todas las direcciones de una máquina pública ($PLATFORM) sin cortafuegos."
+    warn "Si el puerto $PIHOLE_PORT está abierto, puede actuar como resolver DNS abierto."
+    if yes_no "¿Protejo el DNS con el cortafuegos de Nexo?"; then install_firewall; fi
+  fi
+  if (( covers )); then
+    ok "AdGuard está configurado para atender al tailnet"
+  else
+    warn "AdGuard no tiene una escucha del tailnet comprobada en dns.bind_hosts."
+    info "Revisa dns.bind_hosts y añade la IP del tailnet conservando las direcciones que usas."
+  fi
+}
+
+check_pihole_tailnet() {
   local lm; lm=$(ph_get dns.listeningMode)
   if [[ "$lm" == "ALL" ]]; then
     ok "Pi-hole escucha en todas las interfaces: el tailnet llega"
@@ -2600,13 +2705,6 @@ EOF
     fi
   fi
 
-  echo
-  info "Para usar este Pi-hole fuera de casa, en login.tailscale.com/admin/dns:"
-  echo "    · Nameserver global: ${tsip:-<IP del tailnet>}"
-  echo "    · Marca «Override local DNS»"
-  warn "Eso hace que tus equipos dependan de esta máquina SIEMPRE, también con"
-  warn "datos móviles. Si se apaga, se quedan sin DNS en cualquier sitio."
-  pause
 }
 
 # ═══════════════════════════════════════════════════════ AJUSTES DE RED ════════
@@ -2922,8 +3020,26 @@ dns_add_adguard_lists() {
 }
 
 manage_lists_adguard() {
-  echo "  Listas activas en AdGuard:"
-  awk '/^filters:/{f=1;next} /^[A-Za-z_]/{f=0} f && /^  (  )?name:/{sub(/^ *name: */,"");print "    · " $0}' \
+  echo "  Listas de AdGuard:"
+  awk '
+    function emit() {
+      if (url != "") printf "    · [%s] %s\n", enabled, name == "" ? url : name
+      name = url = ""; enabled = "?"
+    }
+    /^[A-Za-z_][A-Za-z_0-9]*:/ { emit(); active = ($0 ~ /^filters:/); next }
+    !active { next }
+    /^[[:space:]]*-[[:space:]]+/ { emit(); sub(/^[[:space:]]*-[[:space:]]+/, "") }
+    {
+      sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "")
+      key = $0; sub(/:.*/, "", key)
+      sub(/^[^:]+:[[:space:]]*/, "")
+      if ($0 ~ /^".*"$/ || $0 ~ /^\047.*\047$/) $0 = substr($0, 2, length($0) - 2)
+      if (key == "url") url = $0
+      if (key == "name") name = $0
+      if (key == "enabled") enabled = $0 == "true" ? "on" : ($0 == "false" ? "off" : "?")
+    }
+    END { emit() }
+  ' \
     "$AGH_YAML" 2>/dev/null || true
   echo
   echo "    1) Añadir listas recomendadas"
@@ -2942,6 +3058,18 @@ manage_lists_adguard() {
   esac
 }
 
+pihole_insert_adlist() {
+  local db="$1" address="$2" comment="$3"
+  local pattern='^https?://([[:alnum:]][[:alnum:].-]*|\[[[:xdigit:]:]+\])(:([0-9]+))?([/?#][^[:space:][:cntrl:]]*)?$'
+  [[ "$address" =~ $pattern ]] || return 2
+  local port="${BASH_REMATCH[3]}"
+  [[ -z "$port" ]] || valid_port "$port" || return 2
+  address=${address//\'/\'\'}
+  comment=${comment//\'/\'\'}
+  pihole-FTL sqlite3 "$db" \
+    "INSERT OR IGNORE INTO adlist (address, comment) VALUES ('$address','$comment'); SELECT changes();" 2>/dev/null || return 1
+}
+
 manage_lists() {
   clear_screen; step "Listas de bloqueo · $(engine_name)"
   if [[ "$ENGINE" == adguard ]]; then
@@ -2950,12 +3078,13 @@ manage_lists() {
     manage_lists_adguard || result=$?
     pause; return "$result"
   fi
-  [[ -r /etc/pihole/gravity.db ]] || { err "Pi-hole no está instalado (falta gravity.db)"; pause; return; }
-  local n; n=$(pihole-FTL sqlite3 /etc/pihole/gravity.db 'SELECT COUNT(*) FROM gravity;' 2>/dev/null)
+  local db=/etc/pihole/gravity.db n
+  [[ -r "$db" ]] || { err "Pi-hole no está instalado (falta gravity.db)"; pause; return; }
+  n=$(pihole-FTL sqlite3 "$db" 'SELECT COUNT(*) FROM gravity;' 2>/dev/null)
   echo "  Dominios bloqueados ahora mismo: ${BLD}${n:-?}${NC}"
   echo
-  pihole-FTL sqlite3 /etc/pihole/gravity.db \
-    "SELECT '  ' || CASE enabled WHEN 1 THEN '[on] ' ELSE '[off]' END || ' ' || COALESCE(comment,address) FROM adlist;" 2>/dev/null
+  pihole-FTL sqlite3 "$db" \
+    "SELECT '  ' || CASE enabled WHEN 1 THEN '[on] ' ELSE '[off]' END || ' ' || COALESCE(NULLIF(comment,''),address) FROM adlist;" 2>/dev/null
   echo
   echo "    1) Añadir listas recomendadas"
   echo "    2) Actualizar gravity ahora"
@@ -2963,13 +3092,17 @@ manage_lists() {
   local o; o=$(ask "Opción:")
   case "$o" in
     1)
-      local e a c added=0 n
+      local e a c added=0 rc
       for e in "${LISTAS_RECOMENDADAS[@]}"; do
         a="${e%%|*}"; c="${e##*|}"
-        # changes() distingue entre insertada e ignorada por duplicada. Antes
-        # se anunciaba "añadida" siempre, aunque la lista ya estuviera puesta.
-        n=$(pihole-FTL sqlite3 /etc/pihole/gravity.db \
-              "INSERT OR IGNORE INTO adlist (address, comment) VALUES ('$a','$c'); SELECT changes();" 2>/dev/null)
+        rc=0
+        # changes() distingue una inserción de una URL duplicada.
+        n=$(pihole_insert_adlist "$db" "$a" "$c") || rc=$?
+        if (( rc )); then
+          if (( rc == 2 )); then warn "URL de lista inválida: $a"
+          else warn "No se pudo añadir: $c"; fi
+          continue
+        fi
         if [[ "$n" == "1" ]]; then ok "$c"; added=$((added+1))
         else info "${DIM}ya estaba:${NC} $c"; fi
       done
@@ -3487,28 +3620,148 @@ dns_optimize() {
     dns_restore_activity "$svc" unbound && dns_save_conf
 }
 
+dns_restore_engine_backup() {
+  local folder="$1" svc target src saved_conf saved_engine np backup_web ports pending
+  local FW_PENDING_TCP="" FW_PENDING_UDP=""
+  svc=$(engine_svc)
+  if [[ "$ENGINE" == adguard ]]; then target="$AGH_YAML"; else target="$PIHOLE_TOML"; fi
+  src="$folder/${target##*/}"; saved_conf="$folder/${CONF##*/}"
+  [[ -f "$src" && ! -L "$src" && -f "$saved_conf" && ! -L "$saved_conf" ]] || return 1
+  saved_engine=$(conf_assignments "$saved_conf" | awk -F= '$1=="ENGINE" {e=$2} END {print e}') || return 1
+  [[ -z "$saved_engine" || "$saved_engine" == "$ENGINE" ]] ||
+    { err "La copia pertenece a otro motor de filtrado"; return 1; }
+  if (( IS_VPS && ! txn_fw )); then
+    err "Activa el cortafuegos de Nexo antes de restaurar el motor en una máquina pública"
+    return 1
+  fi
+  if [[ "$ENGINE" == adguard ]]; then
+    local validation_dir="$txn_dir/validate-adguard"
+    mkdir -- "$validation_dir" &&
+      cp -p -- "$src" "$validation_dir/AdGuardHome.yaml" &&
+      agh_validate_config "$validation_dir/AdGuardHome.yaml" "$validation_dir" || return 1
+    np=$(AGH_YAML="$src" agh_port dns port) &&
+      backup_web=$(AGH_YAML="$src" agh_port http address) || {
+      err "No se pudieron validar los puertos DNS y web de la copia de AdGuard"
+      return 1
+    }
+  else
+    ports=$(pihole_backup_ports "$src") || return 1
+    IFS=$'\t' read -r np backup_web <<<"$ports"
+  fi
+  valid_port "$np" || { err "Puerto DNS inválido en la copia"; return 1; }
+  np=$((10#$np))
+  pending=$(
+    PIHOLE_PORT="$np"
+    if [[ "$ENGINE" == adguard ]]; then
+      WEB_PORT="$backup_web"; AGH_YAML="$src"
+    else
+      ph_get() { printf '%s\n' "$backup_web"; }
+    fi
+    engine_fw_ports || exit 1
+    printf '%s\t%s\n' "$FW_TCP" "$FW_UDP"
+  ) || { err "No se pudieron validar los puertos de la copia"; return 1; }
+  [[ "$np" != "$UNBOUND_PORT" ]] && ! port_taken_by_other "$np" "$svc" ||
+    { err "El puerto DNS $np de la copia está ocupado"; return 1; }
+  if (( txn_fw )); then
+    IFS=$'\t' read -r FW_PENDING_TCP FW_PENDING_UDP <<<"$pending"
+    txn_fw_changed=1
+    install_firewall_quiet prepare || return 1
+    FW_PENDING_TCP=""; FW_PENDING_UDP=""
+  fi
+  dns_touch_service "$svc"
+  systemctl stop "$svc" || return 1
+  if [[ -f "$target" ]]; then
+    cp -p -- "$target" "$txn_dir/${target##*/}" || return 1
+  fi
+  dns_touch_service "$svc" "$target"
+  target=$(realpath -m -- "$target") && fw_replace_file "$src" "$target" || return 1
+  if [[ "$ENGINE" == pihole ]] && ! pihole-FTL dnsmasq-test >/dev/null 2>&1; then
+    err "Pi-hole rechazó la configuración DNS de la copia"
+    return 1
+  fi
+  systemctl start "$svc" || return 1
+  sleep 3
+  dns_verify_engine "$np" || return 1
+  txn_conf_changed=1
+  target=$(realpath -m -- "$CONF") && fw_replace_file "$saved_conf" "$target" || return 1
+  load_conf
+  dns_finish_firewall && dns_restore_activity "$svc" || return 1
+  ok "Configuración de $(engine_name) restaurada"
+}
+
+pihole_backup_ports() {
+  python3 - "$1" <<'PY'
+import sys
+try:
+    import tomllib
+except ImportError:
+    try:
+        import tomli as tomllib
+    except ImportError:
+        sys.exit("Para validar la copia de Pi-hole se necesita Python con tomllib o tomli.")
+
+try:
+    with open(sys.argv[1], "rb") as source:
+        config = tomllib.load(source)
+    dns = config.get("dns", {}).get("port", 53)
+    web = config.get("webserver", {}).get("port", "")
+    if type(dns) is not int or not isinstance(web, str) or any(c in web for c in "\r\n\t"):
+        raise ValueError()
+except (AttributeError, OSError, ValueError):
+    sys.exit("No se pudo validar el TOML de la copia de Pi-hole.")
+print(f"{dns}\t{web}")
+PY
+}
+
 backups_menu() {
   clear_screen; step "Copias de seguridad"
-  local -a list
-  mapfile -t list < <(find "$BACKUP_ROOT" -mindepth 2 -maxdepth 2 -type f -name "${UNBOUND_CONF##*/}" \
-    -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -10 | cut -d ' ' -f 2-)
-  if [[ ${#list[@]} -eq 0 ]]; then info "Todavía no hay copias de Unbound"; pause; return 0; fi
-  local i=1 path folder
-  for path in "${list[@]}"; do
-    folder=${path%/*}
-    printf '    %2d) %s\n' "$i" "${folder##*/}"; i=$((i+1))
-  done
+  local -a list=()
+  local entry folder label unbound engine_file
+  if [[ "$ENGINE" == adguard ]]; then engine_file="${AGH_YAML##*/}"; else engine_file="${PIHOLE_TOML##*/}"; fi
+  while IFS= read -r -d '' entry; do
+    folder="$BACKUP_ROOT/$entry"
+    label=""
+    unbound="$folder/${UNBOUND_CONF##*/}"
+    if [[ -f "$unbound" && ! -L "$unbound" ]]; then label="Unbound"; fi
+    if [[ -f "$folder/$engine_file" && ! -L "$folder/$engine_file" &&
+          -f "$folder/${CONF##*/}" && ! -L "$folder/${CONF##*/}" ]]; then
+      label="${label:+$label, }$(engine_name)"
+    fi
+    [[ -n "$label" ]] || continue
+    list+=("$folder")
+    printf '    %2d) %q (%s)\n' "${#list[@]}" "$entry" "$label"
+    if (( ${#list[@]} == 10 )); then break; fi
+  done < <(backup_dirs)
+  if (( ${#list[@]} == 0 )); then info "Todavía no hay copias para restaurar"; pause; return 0; fi
   echo "     0) Volver"
   echo
   local selected port result=0
-  selected=$(ask "Restaurar la config de Unbound de cuál:")
+  selected=$(ask "Selecciona una copia:")
   [[ "$selected" =~ ^[0-9]{1,2}$ ]] && (( 10#$selected >= 1 && 10#$selected <= ${#list[@]} )) || return 0
-  path=${list[$((10#$selected-1))]}
-  port=$(awk '$1=="port:" {print $2; exit}' "$path") || return 1
-  valid_port "$port" || { err "No se pudo determinar el puerto de la copia"; pause; return 1; }
-  folder=${path%/*}
-  yes_no "¿Restaurar ${folder##*/} y comprobar el puerto $port?" || return 0
-  dns_transaction "unbound $(engine_svc)" dns_change_unbound "$((10#$port))" "$path" || result=$?
+  folder=${list[$((10#$selected-1))]}
+  unbound="$folder/${UNBOUND_CONF##*/}"
+  [[ ! -f "$unbound" || -L "$unbound" ]] || echo "    1) Restaurar Unbound"
+  if [[ -f "$folder/$engine_file" && ! -L "$folder/$engine_file" &&
+        -f "$folder/${CONF##*/}" && ! -L "$folder/${CONF##*/}" ]]; then
+    printf '    2) Restaurar %s y ajustes de Nexo\n' "$(engine_name)"
+  fi
+  echo "    0) Volver"
+  case "$(ask 'Componente a restaurar:')" in
+    1)
+      [[ -f "$unbound" && ! -L "$unbound" ]] || return 1
+      port=$(awk '$1=="port:" {print $2; exit}' "$unbound") || return 1
+      if ! valid_port "$port" || ! unbound-checkconf "$unbound"; then
+        err "Configuración de Unbound inválida en la copia"; pause; return 1
+      fi
+      yes_no "¿Restaurar Unbound y comprobar el puerto $port?" || return 0
+      dns_transaction "unbound $(engine_svc)" dns_change_unbound "$((10#$port))" "$unbound" || result=$?
+      ;;
+    2)
+      yes_no "¿Restaurar $(engine_name) y los ajustes de Nexo?" || return 0
+      dns_transaction "$(engine_svc)" dns_restore_engine_backup "$folder" || result=$?
+      ;;
+    *) return 0 ;;
+  esac
   pause
   return "$result"
 }
@@ -3722,11 +3975,12 @@ engine_fw_ports() {
 fw_trusted_networks() {
   # Lista explícita opcional, nunca source: un dato no puede ejecutar órdenes root.
   FW_V4=""; FW_V6="fe80::/10"
-  local key value net addr prefix
+  local key value net addr prefix settings
   if [[ -f "$FW_TRUST_CONF" ]]; then
+    settings=$(conf_assignments "$FW_TRUST_CONF") || return 1
     while IFS='=' read -r key value; do
       case "$key" in IPV4) FW_V4="$value" ;; IPV6) FW_V6="$value" ;; esac
-    done < "$FW_TRUST_CONF"
+    done <<<"$settings"
   else
     while read -r net; do
       addr=${net%/*}
@@ -3780,40 +4034,84 @@ fw_primary_v4() {
 # Redes IPv4 que las reglas aplicadas dejan pasar. Necesita leer nft.
 # nft imprime `ip saddr 10.0.0.0/8 accept` si hay un solo elemento y
 # `ip saddr { ... }` si hay varios, a veces partido en varias líneas.
-fw_rules_v4() {
-  local table
-  table=$(nft list table inet nexo_dns 2>/dev/null) || return 1
-  awk '
-    /ip saddr/ { inside = 1 }
-    inside {
-      line = $0
-      sub(/.*ip saddr[[:space:]]*/, "", line)
-      sub(/[[:space:]]*accept.*/, "", line)
-      gsub(/[{}]/, " ", line)
-      n = split(line, parts, /[ ,]+/)
-      for (i = 1; i <= n; i++)
-        if (parts[i] ~ /^[0-9.]+[\/][0-9]+$/) print parts[i]
-      if ($0 ~ /accept/) inside = 0
-    }' <<<"$table"
+fw_rules_v4() { fw_rules_trusted ip "$@"; }
+
+fw_rules_trusted() {
+  local family="$1" rules
+  if (( $# == 2 )); then rules="$2"
+  else rules=$(nft list chain inet nexo_dns input 2>/dev/null) || return 1; fi
+  awk -v family="$family" '
+    BEGIN {
+      field = "^[[:space:]]*" family " saddr[[:space:]]+"
+      address = family == "ip" ? "[0-9]+[.][0-9.]+" : "[0-9a-fA-F]*:[0-9a-fA-F:]*"
+      network = "^" address "(/[0-9]+)?$"
+      prefix = family == "ip" ? "/32" : "/128"
+    }
+    {
+      if ($0 ~ field) {
+        rule = $0
+        sub(field, "", rule)
+      } else if (continued) {
+        rule = rule " " $0
+      } else next
+      continued = (rule ~ /^\{/ && rule !~ /\}/)
+      if (continued || !sub(/[[:space:]]+accept[[:space:]]*$/, "", rule)) next
+      if (rule ~ /^\{.*\}$/) { sub(/^\{/, "", rule); sub(/\}$/, "", rule) }
+      sub(/^[[:space:]]+/, "", rule)
+      sub(/[[:space:]]+$/, "", rule)
+      n = split(rule, parts, /[[:space:],]+/)
+      for (i = 1; i <= n; i++) if (parts[i] !~ network) next
+      for (i = 1; i <= n; i++) print parts[i] (parts[i] ~ /\// ? "" : prefix)
+    }' <<<"$rules"
+}
+
+fw_explicit_trust_drift() {
+  local rules_v4="$1" rules_v6
+  need python3 || return 2
+  rules_v6=$(fw_rules_trusted ip6 "$2") || return 2
+  (
+    fw_trusted_networks >/dev/null || exit 2
+    python3 - "$FW_V4 $FW_V6" "$rules_v4 $rules_v6" <<'PY'
+import ipaddress
+import sys
+
+def networks(text):
+    items = [ipaddress.ip_network(item, strict=False)
+             for item in text.replace(",", " ").split()]
+    return {str(net) for version in (4, 6) for net in ipaddress.collapse_addresses(
+        item for item in items if item.version == version)}
+
+try:
+    expected, active = map(networks, sys.argv[1:])
+except ValueError:
+    sys.exit(2)
+extra = sorted(active - expected)
+missing = sorted(expected - active)
+if extra:
+    print("redes no declaradas en las reglas: " + ", ".join(extra))
+if missing:
+    print("redes declaradas sin cubrir: " + ", ".join(missing))
+sys.exit(int(bool(extra or missing)))
+PY
+    case "$?" in 0) exit 0 ;; 1) exit 1 ;; *) exit 2 ;; esac
+  )
 }
 
 # 0 = sin deriva · 1 = deriva (imprime el motivo) · 2 = no se pudo comprobar.
 fw_trust_drift() {
-  local rules connected_rows connected explicit="" net primary stale="" missing=""
-  rules=$(fw_rules_v4) || return 2
+  local ruleset rules connected_rows connected net primary stale="" missing=""
+  ruleset=$(nft list chain inet nexo_dns input 2>/dev/null) || return 2
+  rules=$(fw_rules_v4 "$ruleset") || return 2
+  if [[ -f "$FW_TRUST_CONF" ]]; then
+    fw_explicit_trust_drift "$rules" "$ruleset"
+    return $?
+  fi
   connected_rows=$(fw_connected_v4) || return 2
   connected=$(cut -f1 <<<"$connected_rows")
-  if [[ -f "$FW_TRUST_CONF" ]]; then
-    explicit=$(
-      fw_trusted_networks >/dev/null || exit 1
-      for net in ${FW_V4//,/ }; do printf '%s\n' "$net"; done
-    ) || return 2
-  fi
   primary=$(fw_primary_v4 "$connected_rows") || primary=""
   while read -r net; do
     [[ -n "$net" ]] || continue
-    if ! grep -Fxq -- "$net" <<<"$connected" &&
-       ! grep -Fxq -- "$net" <<<"$explicit"; then
+    if ! grep -Fxq -- "$net" <<<"$connected"; then
       stale="${stale:+$stale, }$net"
     fi
   done <<<"$rules"
@@ -4172,6 +4470,7 @@ EOF
     ok "Reglas cargadas · TCP {$FW_TCP} · UDP {$FW_UDP}"
     if (( prepare )); then info "Puertos protegidos para la transición. Respaldo: $bk"
     else ok "DNS comprobado; servicio activo y habilitado. Respaldo: $bk"; fi
+    backup_prune firewall "$bk" || warn "No se pudo completar la retención de copias del firewall"
     return 0
   fi
   err "Falló la persistencia o la comprobación: restaurando el estado anterior"

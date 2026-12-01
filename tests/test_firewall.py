@@ -79,8 +79,8 @@ out=$(fw_trust_drift); printf '%s|%s\\n' "$?" "$out"
         result = self.shell('''
 FW_TRUST_CONF=$(mktemp)
 trap 'rm -f -- "$FW_TRUST_CONF"' EXIT
-printf 'IPV4=192.168.1.0/24, 10.9.0.0/16\\n' > "$FW_TRUST_CONF"
-nft() { printf 'table inet nexo_dns {\\n\\tchain input {\\n\\t\\tip saddr { 192.168.1.0/24, 10.9.0.0/16 } accept\\n\\t}\\n}\\n'; }
+printf 'IPV4=192.168.1.0/24, 10.9.0.0/16\\nIPV6=fe80:0:0:0:0:0:0:0/10\\n' > "$FW_TRUST_CONF"
+nft() { printf 'table inet nexo_dns {\\n\\tchain input {\\n\\t\\tip saddr { 192.168.1.0/24, 10.9.0.0/16 } accept\\n\\t\\tip6 saddr fe80::/10 accept\\n\\t}\\n}\\n'; }
 ip() { printf '192.168.1.0/24 dev eth0 proto kernel scope link src 192.168.1.10\\n'; }
 LISTEN_IP=192.168.1.10
 out=$(fw_trust_drift); printf '%s|%s\\n' "$?" "$out"
@@ -100,6 +100,51 @@ printf '%s|%s\\n' "$rc" "$out"
         rc, message = result.stdout.strip().split("|", 1)
         self.assertEqual(rc, "1")
         self.assertIn("192.168.1.0/24", message)
+
+    def test_explicit_trust_replaces_lan_even_when_empty(self):
+        result = self.shell(r'''
+FW_TRUST_CONF=$(mktemp)
+trap 'rm -f -- "$FW_TRUST_CONF"' EXIT
+LISTEN_IP=192.168.1.10
+ip() { printf '192.168.1.0/24 dev eth0 scope link src 192.168.1.10\n'; }
+nft() { printf '%s\n' "$fake_rules"; }
+printf ' IPV4 = 10.9.0.0/16  # VPN\r\n IPV6 = # ninguna\r\n' > "$FW_TRUST_CONF"
+fake_rules='ip saddr 10.9.0.0/16 accept'
+fw_trust_drift || exit 1
+fake_rules='ip saddr 192.168.1.0/24 accept'
+out=$(fw_trust_drift); [[ $? == 1 && "$out" == *10.9.0.0/16* && "$out" == *192.168.1.0/24* ]] || exit 2
+printf 'IPV4 = # ninguna\r\nIPV6=\r\n' > "$FW_TRUST_CONF"
+fake_rules=''
+fw_trust_drift
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_load_conf_accepts_spaces_comments_crlf_and_final_line(self):
+        result = self.shell(r'''
+CONF=$(mktemp)
+trap 'rm -f -- "$CONF"' EXIT
+printf ' LISTEN_IP = 192.0.2.10  # LAN\r\n WEB_PORT = 8181\r\n ENGINE = adguard' > "$CONF"
+UNBOUND_CONF=/nonexistent/nexo-test
+detect_engine() { :; }
+load_conf
+printf '%s\n' "$LISTEN_IP|$WEB_PORT|$ENGINE"
+''')
+        self.assertEqual(result.stdout.strip(), "192.0.2.10|8181|adguard")
+
+    def test_explicit_trust_does_not_count_drops_or_conditional_allows(self):
+        result = self.shell(r'''
+FW_TRUST_CONF=$(mktemp)
+trap 'rm -f -- "$FW_TRUST_CONF"' EXIT
+printf 'IPV4=10.9.0.0/16\nIPV6=fd42::/64\n' > "$FW_TRUST_CONF"
+nft() {
+  [[ "$*" == "list chain inet nexo_dns input" ]] || return 1
+  printf 'ip saddr 10.9.0.0/16 drop\nip6 saddr fd42::/64 tcp dport 53 accept\n'
+}
+fw_trust_drift
+''')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("10.9.0.0/16", result.stdout)
+        self.assertIn("fd42::/64", result.stdout)
 
     def test_trust_drift_parses_single_element_without_braces(self):
         """nft quita las llaves cuando el conjunto tiene un solo elemento."""
