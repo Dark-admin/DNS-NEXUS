@@ -8,6 +8,8 @@
   descarga para usar `Dark-admin/DNS-NEXUS`.
 - Amplía la validación de CI a la sintaxis del ensayo Bash del firewall y
   a la compilación de todos los módulos Python de pruebas.
+- Actualiza las acciones oficiales de CI a Node.js 24 y las fija por commit
+  para evitar cambios implícitos en etiquetas móviles.
 
 ## 4.7
 
