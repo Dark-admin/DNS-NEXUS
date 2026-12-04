@@ -26,6 +26,9 @@ DNS-NEXUS continúa el proyecto `Dark-admin/pihole-unbound-manager`, conservando
 su historial y licencia. Los comandos `nexo-dns.sh`, `menu` y las rutas de
 configuración mantienen sus nombres para conservar la compatibilidad.
 
+Decisiones técnicas: [confianza del firewall](docs/decisions/confianza-del-firewall.md)
+y [diagnóstico de rendimiento](docs/decisions/diagnostico-de-rendimiento.md).
+
 Un servidor DNS para tu casa que **bloquea publicidad y rastreo** y que
 **resuelve por su cuenta** preguntando a los servidores raíz (Unbound), en vez de
 delegar en Google o Cloudflare.
