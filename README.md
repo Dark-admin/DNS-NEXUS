@@ -2,7 +2,7 @@
 
 <img src="assets/logo.svg" width="140" alt="logo">
 
-# nexo-dns
+# DNS-NEXUS
 
 **DNS privado, filtrado y recursivo — en casa o en una VPS**
 
@@ -14,13 +14,17 @@ Pi-hole **o** AdGuard Home, + Unbound + Tailscale, en un solo script con panel d
 ![Unbound](https://img.shields.io/badge/Unbound-2BC4DC?style=flat-square)
 ![Tailscale](https://img.shields.io/badge/Tailscale-242424?style=flat-square&logo=tailscale&logoColor=white)
 ![License](https://img.shields.io/badge/license-MIT-brightgreen?style=flat-square)
-[![CI](https://github.com/Dark-admin/pihole-unbound-manager/actions/workflows/ci.yml/badge.svg)](https://github.com/Dark-admin/pihole-unbound-manager/actions/workflows/ci.yml)
+[![CI](https://github.com/Dark-admin/DNS-NEXUS/actions/workflows/ci.yml/badge.svg)](https://github.com/Dark-admin/DNS-NEXUS/actions/workflows/ci.yml)
 
 </div>
 
 ---
 
 ## Qué es
+
+DNS-NEXUS continúa el proyecto `Dark-admin/pihole-unbound-manager`, conservando
+su historial y licencia. Los comandos `nexo-dns.sh`, `menu` y las rutas de
+configuración mantienen sus nombres para conservar la compatibilidad.
 
 Un servidor DNS para tu casa que **bloquea publicidad y rastreo** y que
 **resuelve por su cuenta** preguntando a los servidores raíz (Unbound), en vez de
@@ -50,9 +54,34 @@ Los dos pueden estar instalados a la vez, pero **solo uno puede tener el puerto
 
 ## Instalación
 
-Descarga una versión desde [Releases](https://github.com/Dark-admin/pihole-unbound-manager/releases),
-verifica los SHA-256 del manifiesto correspondiente y ejecuta desde la carpeta
-extraída.
+### Validar el código antes de instalar
+
+En Linux, desde la carpeta del repositorio y sin `sudo`:
+
+```bash
+bash -n nexo-dns.sh
+bash -n tests/test_firewall_namespace.sh
+python3 -m compileall -q dashboard.py tests
+python3 -m unittest discover -s tests -v
+shellcheck -S warning nexo-dns.sh tests/test_firewall_namespace.sh
+```
+
+Se necesitan Bash, Python 3.8 o posterior y ShellCheck. La CI también prueba
+el firewall real en un namespace aislado y la instalación del menú en un
+runner desechable. Estas pruebas no sustituyen una validación de despliegue
+en el servidor de destino.
+
+### Instalar en Linux
+
+Clona el repositorio completo y entra en la carpeta:
+
+```bash
+git clone https://github.com/Dark-admin/DNS-NEXUS.git
+cd DNS-NEXUS
+```
+
+Esta migración conserva la versión interna 4.7; no publica una release nueva.
+Ejecuta la instalación en el servidor Linux de destino:
 
 ```bash
 sudo bash nexo-dns.sh install

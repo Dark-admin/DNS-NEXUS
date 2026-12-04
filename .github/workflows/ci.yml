@@ -17,7 +17,9 @@ jobs:
       - name: Instalar ShellCheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck nftables
       - name: Validar sintaxis
-        run: bash -n nexo-dns.sh
+        run: |
+          bash -n nexo-dns.sh
+          bash -n tests/test_firewall_namespace.sh
       - name: Ejecutar ShellCheck
         run: shellcheck -S warning nexo-dns.sh tests/test_firewall_namespace.sh
       - name: Probar firewall real en namespace aislado
@@ -83,6 +85,6 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Compilar
-        run: python -m py_compile dashboard.py
+        run: python -m compileall -q dashboard.py tests
       - name: Ejecutar pruebas
         run: python -m unittest discover -s tests -v

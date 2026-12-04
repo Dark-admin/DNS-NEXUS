@@ -1,5 +1,14 @@
 # Cambios
 
+## Sin publicar — migración a DNS-NEXUS
+
+- Conserva el historial de `Dark-admin/pihole-unbound-manager` y la versión
+  interna 4.7; mantiene comandos y rutas de configuración compatibles.
+- Actualiza el repositorio de instalación, la insignia CI y la ayuda de
+  descarga para usar `Dark-admin/DNS-NEXUS`.
+- Amplía la validación de CI a la sintaxis del ensayo Bash del firewall y
+  a la compilación de todos los módulos Python de pruebas.
+
 ## 4.7
 
 - Añade `perf`, un diagnóstico temporal de cinco minutos para Pi-hole FTL que

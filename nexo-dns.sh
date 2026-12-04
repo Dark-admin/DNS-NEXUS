@@ -4606,7 +4606,7 @@ panel() {
   if [[ ! -t 0 ]]; then
     err "El panel necesita un terminal interactivo."
     echo "  Descarga el script y ejecútalo, en vez de pasarlo por una tubería:"
-    echo "    ${BLD}curl -fsSLO https://raw.githubusercontent.com/Dark-admin/pihole-unbound-manager/main/nexo-dns.sh${NC}"
+    echo "    ${BLD}curl -fsSLO https://raw.githubusercontent.com/Dark-admin/DNS-NEXUS/main/nexo-dns.sh${NC}"
     echo "    ${BLD}sudo bash nexo-dns.sh${NC}"
     echo "  O usa una orden directa:  ${BLD}status${NC} · ${BLD}health${NC} · ${BLD}install${NC} · ${BLD}optimize${NC}"
     exit 1
