@@ -24,7 +24,9 @@ class TuiBrandTests(unittest.TestCase):
         return subprocess.run(
             ["bash", str(SCRIPT), "banner"],
             cwd=str(ROOT), env=env, capture_output=True, text=True,
-            timeout=10, check=False,
+            # 30 s: en Windows/MSYS el arranque de bash y el dibujo del logo
+            # grande pueden pasar de 10 s; la aserción no cambia, solo la espera.
+            timeout=30, check=False,
         )
 
     def assert_box_is_aligned(self, output):
