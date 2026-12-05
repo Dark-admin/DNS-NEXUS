@@ -146,38 +146,53 @@ También puedes abrir una copia del script directamente:
 sudo bash nexo-dns.sh
 ```
 
-### Actualizar a 4.7
+### Actualizar desde un commit revisado
 
-Extrae `nexo-dns-4.7.zip` junto al script actual y coloca el manifiesto
-`SHA256SUMS-v4.7.txt` en la misma carpeta que el ZIP. Usa el bloque desde esa
-carpeta. Cada comprobación debe terminar bien antes de reemplazar el script.
+La etiqueta histórica `v4.7` es anterior a correcciones y al soporte JSON de
+`main`. Ambos árboles muestran `nexo-dns 4.7`: ese número no permite decidir
+cuál es más reciente. No uses un archivo generado desde esa etiqueta para
+actualizar una copia posterior. Las etiquetas no garantizan que exista una
+release con ZIP y manifiesto publicados.
 
-> Las etiquetas `v4.4` a `v4.7` existen en el repositorio, pero no hay releases
-> con artefactos adjuntos: el ZIP y su manifiesto son la copia que distribuyas
-> tú. Si no dispones de ella, extrae el árbol de la etiqueta con
-> `git archive --format=zip --prefix=nexo-dns-4.7/ -o nexo-dns-4.7.zip v4.7`
-> y genera el manifiesto sobre los archivos extraídos antes de ejecutar el
-> bloque.
+Prepara una copia nueva, sin reemplazar la que estás usando. Ejecuta este
+bloque en Linux desde una carpeta donde todavía no exista `DNS-NEXUS-revision`:
 
 ```bash
 (
-  set -e
-  release=./nexo-dns-4.7
-  (cd "$release" && sha256sum --strict -c ../SHA256SUMS-v4.7.txt)
-  bash -n "$release/nexo-dns.sh"
-  test "$(bash "$release/nexo-dns.sh" --version)" = 'nexo-dns 4.7'
-  backup=$(mktemp ./nexo-dns.sh.bak.XXXXXX)
-  cp -p -- nexo-dns.sh "$backup"
-  swap=$(mktemp ./.nexo-dns.sh.XXXXXX)
-  trap 'rm -f -- "$swap"' EXIT
-  install -m 755 -- "$release/nexo-dns.sh" "$swap"
-  mv -fT -- "$swap" nexo-dns.sh
+  set -eu
+  git clone --branch main --single-branch https://github.com/Dark-admin/DNS-NEXUS.git DNS-NEXUS-revision
+  cd DNS-NEXUS-revision
+  revision=$(git rev-parse HEAD)
+  git checkout --detach "$revision"
+  printf 'Commit preparado: %s\n' "$revision"
+  bash -n nexo-dns.sh
+  bash -n tests/test_firewall_namespace.sh
+  python3 -m compileall -q dashboard.py tests
+  python3 -m unittest discover -s tests -v
+  shellcheck -S warning nexo-dns.sh tests/test_firewall_namespace.sh
 )
 ```
 
-Después del reemplazo, `sudo bash nexo-dns.sh audit` comprueba el estado.
-Si usas `sudo menú`, ejecuta `sudo bash nexo-dns.sh install-menu` para
-actualizar también el comando instalado.
+Cada comprobación debe terminar correctamente. Comprueba además que la
+[CI](https://github.com/Dark-admin/DNS-NEXUS/actions/workflows/ci.yml) corresponde
+al **commit completo mostrado** y revisa sus cambios y omisiones antes de
+instalarlo. Conserva ese identificador con tu respaldo; no hagas `git pull`
+entre la validación y la instalación. Si tu copia actual contiene cambios
+locales o una rama todavía no fusionada, compara ambos árboles antes de
+sustituirla: `main` podría no incluir esos cambios.
+
+Desde `DNS-NEXUS-revision`, guarda una copia de tu script instalado y ejecuta
+`sudo bash nexo-dns.sh install-menu` para actualizar el acceso `sudo menú`.
+Después, `sudo /usr/local/bin/menu audit` comprueba el estado. Conserva también
+la carpeta anterior si ejecutabas el script directamente. El panel Python se
+actualiza aparte, usando `dashboard.py` de este mismo commit con tus opciones
+habituales; `install-menu` no lo instala ni reinicia.
+
+Si distribuyes un ZIP, créalo desde ese commit revisado y conserva su SHA
+completo junto al archivo. Un manifiesto calculado sobre tu propia extracción
+solo detecta modificaciones posteriores; no autentica por sí mismo el origen
+de la descarga.
+
 `sudo bash nexo-dns.sh firewall` muestra los puertos y redes que se protegerán
 y solicita confirmación antes de actualizar el firewall.
 Revisa las redes de confianza antes de aplicar: un cliente de otra subred

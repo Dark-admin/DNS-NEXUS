@@ -17,8 +17,10 @@
 - La suite omite en Windows, con motivo explícito, las pruebas que dependen de
   permisos POSIX, enlaces simbólicos o semántica de sockets; en Linux se
   ejecutan todas.
-- El README gana un índice de documentación y aclara que las etiquetas no
-  publican artefactos: el ZIP de actualización se construye desde la etiqueta.
+- El README gana un índice de documentación y prepara la actualización desde
+  un commit de `main` identificado y validado. Advierte que la etiqueta histórica
+  `v4.7` no contiene las correcciones posteriores y que un manifiesto generado
+  localmente no autentica el origen de una descarga.
 - Rendimiento del panel: colorear el logotipo ya no lanza un subproceso por
   carácter. El banner grande pasa de 30 s a 2,3 s en Windows/MSYS y alivia cada
   redibujado en la Raspberry; la salida es idéntica byte a byte.
