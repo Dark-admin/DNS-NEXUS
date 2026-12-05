@@ -4,6 +4,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from platform_support import requires_linux
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,6 +92,7 @@ printf '%s|%s|%s\n' "$BOXW" "$MENU_COLS" "$LAYOUT"
             "Descarga el instalador a un temporal, valídalo y luego ejecútalo",
         )
 
+    @requires_linux
     def test_menu_shortcuts_work_without_the_extracted_script(self):
         with tempfile.TemporaryDirectory() as directory:
             env = dict(os.environ, TEST_BIN=directory)

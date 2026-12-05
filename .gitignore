@@ -1,3 +1,31 @@
-*.log
-__pycache__/
+# Sistema
 .DS_Store
+Thumbs.db
+desktop.ini
+
+# Registros y temporales
+*.log
+*.tmp
+*.swp
+*~
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Editores
+.vscode/
+.idea/
+*.sublime-workspace
+
+# Entorno local
+.env

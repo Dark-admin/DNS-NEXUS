@@ -10,6 +10,15 @@
   a la compilación de todos los módulos Python de pruebas.
 - Actualiza las acciones oficiales de CI a Node.js 24 y las fija por commit
   para evitar cambios implícitos en etiquetas móviles.
+- Organiza el repositorio para contribuir: `CONTRIBUTING.md`, plantillas de
+  incidencia y de PR, Dependabot para las acciones y `make check` con el mismo
+  umbral de ShellCheck que la CI.
+- Añade un índice y una plantilla de decisiones técnicas en `docs/decisions/`.
+- La suite omite en Windows, con motivo explícito, las pruebas que dependen de
+  permisos POSIX, enlaces simbólicos o semántica de sockets; en Linux se
+  ejecutan todas.
+- El README gana un índice de documentación y aclara que las etiquetas no
+  publican artefactos: el ZIP de actualización se construye desde la etiqueta.
 
 ## 4.7
 

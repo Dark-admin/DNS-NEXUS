@@ -1,0 +1,3 @@
+# Dialecto explícito para todas las comprobaciones del repositorio.
+# La CI ejecuta `shellcheck -S warning`, que es el umbral aceptado.
+shell=bash

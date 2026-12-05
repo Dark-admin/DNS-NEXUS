@@ -26,8 +26,15 @@ DNS-NEXUS continúa el proyecto `Dark-admin/pihole-unbound-manager`, conservando
 su historial y licencia. Los comandos `nexo-dns.sh`, `menu` y las rutas de
 configuración mantienen sus nombres para conservar la compatibilidad.
 
-Decisiones técnicas: [confianza del firewall](docs/decisions/confianza-del-firewall.md)
-y [diagnóstico de rendimiento](docs/decisions/diagnostico-de-rendimiento.md).
+## Documentación
+
+| Documento | Para qué |
+|---|---|
+| [Decisiones técnicas](docs/decisions/README.md) | Por qué el firewall, Unbound y el diagnóstico funcionan así |
+| [Cambios](CHANGELOG.md) | Qué entró en cada versión |
+| [Seguridad](SECURITY.md) | Cómo informar de una vulnerabilidad y cómo desplegar el panel |
+| [Contribuir](CONTRIBUTING.md) | Entorno, comprobaciones y convenciones |
+
 
 Un servidor DNS para tu casa que **bloquea publicidad y rastreo** y que
 **resuelve por su cuenta** preguntando a los servidores raíz (Unbound), en vez de
@@ -73,6 +80,11 @@ Se necesitan Bash, Python 3.8 o posterior y ShellCheck. La CI también prueba
 el firewall real en un namespace aislado y la instalación del menú en un
 runner desechable. Estas pruebas no sustituyen una validación de despliegue
 en el servidor de destino.
+
+`make check` reúne las mismas comprobaciones que la CI. En Windows, la suite
+omite las pruebas que dependen de permisos POSIX y enlaces simbólicos
+(`tests/platform_support.py`); ejecútala en WSL o en un contenedor Linux antes
+de dar un cambio por bueno.
 
 ### Instalar en Linux
 
@@ -139,6 +151,13 @@ sudo bash nexo-dns.sh
 Extrae `nexo-dns-4.7.zip` junto al script actual y coloca el manifiesto
 `SHA256SUMS-v4.7.txt` en la misma carpeta que el ZIP. Usa el bloque desde esa
 carpeta. Cada comprobación debe terminar bien antes de reemplazar el script.
+
+> Las etiquetas `v4.4` a `v4.7` existen en el repositorio, pero no hay releases
+> con artefactos adjuntos: el ZIP y su manifiesto son la copia que distribuyas
+> tú. Si no dispones de ella, extrae el árbol de la etiqueta con
+> `git archive --format=zip --prefix=nexo-dns-4.7/ -o nexo-dns-4.7.zip v4.7`
+> y genera el manifiesto sobre los archivos extraídos antes de ejecutar el
+> bloque.
 
 ```bash
 (
