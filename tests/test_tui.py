@@ -4,6 +4,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from platform_support import requires_linux
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,7 +24,9 @@ class TuiBrandTests(unittest.TestCase):
         return subprocess.run(
             ["bash", str(SCRIPT), "banner"],
             cwd=str(ROOT), env=env, capture_output=True, text=True,
-            timeout=10, check=False,
+            # 30 s: en Windows/MSYS el arranque de bash y el dibujo del logo
+            # grande pueden pasar de 10 s; la aserción no cambia, solo la espera.
+            timeout=30, check=False,
         )
 
     def assert_box_is_aligned(self, output):
@@ -91,6 +94,7 @@ printf '%s|%s|%s\n' "$BOXW" "$MENU_COLS" "$LAYOUT"
             "Descarga el instalador a un temporal, valídalo y luego ejecútalo",
         )
 
+    @requires_linux
     def test_menu_shortcuts_work_without_the_extracted_script(self):
         with tempfile.TemporaryDirectory() as directory:
             env = dict(os.environ, TEST_BIN=directory)

@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from platform_support import requires_linux
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -178,6 +179,7 @@ manage_lists_adguard
         self.assertIn("[off] https://example.test/no-name", result.stdout)
         self.assertIn("[on] Named filter", result.stdout)
 
+    @requires_linux
     def test_restore_active_adguard_config_from_backup_menu(self):
         result = self.shell(r'''
 ENGINE=adguard
@@ -197,6 +199,7 @@ backups_menu
         self.assertIn("LISTEN_IP=192.0.2.12", (self.path / "nexo-dns.conf").read_text())
         self.assertEqual(self.state("AdGuardHome"), (True, False))
 
+    @requires_linux
     def test_engine_backup_reverts_after_failed_dns_check(self):
         result = self.shell(r'''
 ENGINE=adguard
@@ -215,6 +218,7 @@ dns_transaction "$AGH_SVC" dns_restore_engine_backup "$saved"
         self.assertIn("LISTEN_IP=192.0.2.99", (self.path / "nexo-dns.conf").read_text())
         self.assertEqual(self.state("AdGuardHome"), (True, False))
 
+    @requires_linux
     def test_restore_protects_dns_web_and_encrypted_ports_before_restarting(self):
         result = self.shell(r'''
 ENGINE=adguard
@@ -251,6 +255,7 @@ dns_transaction "$AGH_SVC" dns_restore_engine_backup "$saved"
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("prepared", result.stdout)
 
+    @requires_linux
     def test_backup_retention_keeps_only_managed_directories_in_its_group(self):
         result = self.shell(r'''
 mkdir -p "$BACKUP_ROOT/manual" "$BACKUP_ROOT/firewall.oldtest"
@@ -274,6 +279,7 @@ find "$BACKUP_ROOT" -name '.nexo-dns-backup' -type f | wc -l
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout.splitlines()[-1], "10")
 
+    @requires_linux
     def test_invalid_adguard_backup_leaves_service_untouched(self):
         result = self.shell(r'''
 ENGINE=adguard
@@ -288,6 +294,7 @@ dns_transaction "$AGH_SVC" dns_restore_engine_backup "$saved"
         self.assertFalse((self.path / "events").exists())
         self.assertEqual(self.state("AdGuardHome"), (True, False))
 
+    @requires_linux
     def test_pihole_toml_backup_and_nexo_settings_are_restored(self):
         try:
             import tomllib
@@ -502,6 +509,7 @@ do_install
         self.assertEqual(self.state("unbound"), (True, True))
         self.assertEqual((self.path / "pi-hole.conf").read_text(), "server:\n  port: 5335\n")
 
+    @requires_linux
     def test_restore_filters_invalid_backups_and_repoints_filter(self):
         result = self.shell(r'''
 mkdir -p "$BACKUP_ROOT/valid" "$BACKUP_ROOT/firewall"
@@ -580,6 +588,7 @@ dns_transaction 'pihole-FTL' custom_operation
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertNotIn('operation ran', result.stdout)
 
+    @requires_linux
     def test_rollback_stops_pending_target_and_protects_old_port_before_start(self):
         result = self.shell(r'''
 fw_active() { return 0; }
@@ -599,6 +608,7 @@ dns_transaction "pihole-FTL $AGH_SVC" failed_change
         self.assertLess(events.index('stop:AdGuardHome'), events.index('firewall-restored'))
         self.assertLess(events.index('firewall-restored'), events.index('start:pihole-FTL'))
 
+    @requires_linux
     def test_rollback_preserves_current_firewall_when_service_cannot_stop(self):
         result = self.shell(r'''
 fw_active() { return 0; }
@@ -616,6 +626,7 @@ dns_transaction "$AGH_SVC" failed_change
         self.assertIn("Reversión incompleta", result.stdout)
         self.assertFalse((self.path / "restored-firewall").exists())
 
+    @requires_linux
     def test_rollback_preserves_current_firewall_when_config_cannot_restore(self):
         result = self.shell(r'''
 fw_active() { return 0; }
@@ -636,6 +647,7 @@ dns_transaction pihole-FTL failed_change
         self.assertFalse(self.state("pihole-FTL")[0])
         self.assertNotIn("stop:systemd-resolved", (self.path / "events").read_text())
 
+    @requires_linux
     def test_adguard_lists_keep_existing_yaml_indentation(self):
         result = self.shell(r'''
 ENGINE=adguard
@@ -656,6 +668,7 @@ manage_lists_adguard
         self.assertNotIn("migración del validador", config)
         self.assertTrue(self.state("AdGuardHome")[0])
 
+    @requires_linux
     def test_adguard_lists_validate_before_replacing_current_yaml(self):
         result = self.shell(r'''
 ENGINE=adguard
@@ -676,6 +689,7 @@ manage_lists_adguard
                          (self.path / "before.yaml").read_bytes())
         self.assertTrue(self.state("AdGuardHome")[0])
 
+    @requires_linux
     def test_adguard_lists_restore_previous_config_after_failed_start(self):
         result = self.shell(r'''
 ENGINE=adguard

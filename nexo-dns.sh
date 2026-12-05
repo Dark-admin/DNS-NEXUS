@@ -295,25 +295,29 @@ LOGO_UNB=(
 )
 
 # Devuelve el color de una celda del dibujo.
-logo_color() {   # $1 PIH|AGH|UNB · $2 fila · $3 caracter · $4 nº de filas
-  [[ "$3" == '@' ]] && { printf '%s' "$LOGO_BG"; return; }
+logo_color() {   # $1 PIH|AGH|UNB · $2 fila · $3 carácter · $4 nº de filas
+  # Deja el color en LOGO_COL en vez de imprimirlo: render_logo lo llama una vez
+  # por carácter —unas 1.500 en una ventana grande— y con `$(...)` cada llamada
+  # costaba un proceso. En la Raspberry se notaba en cada redibujado y en
+  # Windows/MSYS convertía el banner en 20 s.
+  if [[ "$3" == '@' ]]; then LOGO_COL="$LOGO_BG"; return; fi
   # Las fronteras van en proporcion al alto para que valgan igual con el dibujo
   # grande de 22 filas y con el reducido de 11.
   local r=$(( $2 * 22 / $4 ))
   if [[ "$1" == PIH ]]; then
-    if   (( r <= 6  )); then printf '%s' "$PHG"     # hojas
-    elif (( r <= 13 )); then printf '%s' "$PH"      # baya, mitad de arriba
-    else                     printf '%s' "$PHD"     # baya, mitad de abajo
+    if   (( r <= 6  )); then LOGO_COL="$PHG"     # hojas
+    elif (( r <= 13 )); then LOGO_COL="$PH"      # baya, mitad de arriba
+    else                     LOGO_COL="$PHD"     # baya, mitad de abajo
     fi
   elif [[ "$1" == AGH ]]; then
-    if [[ "$3" == '+' ]]; then printf '%s' "$AGL" # marca de verificación
-    elif (( r <= 10 )); then printf '%s' "$AG"     # mitad iluminada
-    else                       printf '%s' "$AGD"   # base del escudo
+    if [[ "$3" == '+' ]]; then LOGO_COL="$AGL"   # marca de verificación
+    elif (( r <= 10 )); then LOGO_COL="$AG"      # mitad iluminada
+    else                     LOGO_COL="$AGD"     # base del escudo
     fi
   else
-    if   (( r <= 12 )); then printf '%s' "$UB"      # brazos cian
-    elif (( r <= 14 )); then [[ "$3" == '%' ]] && printf '%s' "$UBN" || printf '%s' "$UB"
-    else                     printf '%s' "$UBN"     # galon azul
+    if   (( r <= 12 )); then LOGO_COL="$UB"      # brazos cian
+    elif (( r <= 14 )); then [[ "$3" == '%' ]] && LOGO_COL="$UBN" || LOGO_COL="$UB"
+    else                     LOGO_COL="$UBN"     # galon azul
     fi
   fi
 }
@@ -329,7 +333,7 @@ render_logo() {         # $1 nombre del array · $2 etiqueta PIH|AGH|UNB
     line=''; prev='@@'
     for (( i=0; i<${#_a[r]}; i++ )); do
       ch="${_a[r]:i:1}"
-      col=$(logo_color "$2" "$r" "$ch" "$n")
+      logo_color "$2" "$r" "$ch" "$n"; col="$LOGO_COL"
       if [[ "$col" != "$prev" ]]; then line+="${NC}${col}"; prev="$col"; fi
       # el fondo sin color se deja en blanco, que es lo que lo hace legible
       if [[ "$ch" == '@' && -z "$LOGO_BG" ]]; then line+=' '; else line+="$ch"; fi

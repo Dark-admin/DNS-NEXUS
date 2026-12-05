@@ -1,0 +1,81 @@
+name: Error o comportamiento inesperado
+description: Algo no funciona como describe el README
+title: "[error] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        No pegues contraseñas, claves de Tailscale, IP públicas ni copias de
+        `/etc/pihole` o `/etc/AdGuardHome`. Para una vulnerabilidad usa
+        **Security → Report a vulnerability** (ver `SECURITY.md`).
+
+  - type: textarea
+    id: que-ocurre
+    attributes:
+      label: Qué ocurre
+      description: El comportamiento observado y el que esperabas.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduccion
+    attributes:
+      label: Pasos para reproducirlo
+      description: Las órdenes exactas, en orden, desde un estado conocido.
+      placeholder: |
+        1. sudo bash nexo-dns.sh install
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Versión de Nexo DNS
+      description: Salida de `bash nexo-dns.sh --version`.
+      placeholder: nexo-dns 4.7
+    validations:
+      required: true
+
+  - type: dropdown
+    id: motor
+    attributes:
+      label: Motor activo
+      options:
+        - Pi-hole
+        - AdGuard Home
+        - Ambos instalados
+        - Ninguno (falla la instalación)
+
+  - type: input
+    id: sistema
+    attributes:
+      label: Sistema y hardware
+      placeholder: Raspberry Pi OS 13 en Pi 3B / Debian 12 en VPS t3.small
+    validations:
+      required: true
+
+  - type: textarea
+    id: salida
+    attributes:
+      label: Salida relevante
+      description: Recorta a las líneas útiles. Revisa que no queden datos privados.
+      render: shell
+
+  - type: textarea
+    id: diagnostico
+    attributes:
+      label: Diagnóstico
+      description: Si puedes, pega la salida de `sudo bash nexo-dns.sh audit` y `sudo bash nexo-dns.sh status`.
+      render: shell
+
+  - type: checkboxes
+    id: comprobado
+    attributes:
+      label: Antes de enviar
+      options:
+        - label: He revisado que no haya credenciales, claves ni IP privadas reales en el informe.
+          required: true
+        - label: He comprobado que la versión es la de `main` o la última etiqueta.
+          required: true

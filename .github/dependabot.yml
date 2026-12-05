@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # Las acciones de CI están fijadas por commit; Dependabot propone el cambio
+  # de SHA y de versión en un PR revisable.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: ci

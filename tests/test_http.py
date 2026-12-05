@@ -12,6 +12,7 @@ from unittest import mock
 
 import dashboard
 import test_dashboard
+from platform_support import requires_linux
 
 
 class HttpIntegrationTests(unittest.TestCase):
@@ -110,6 +111,7 @@ class HttpIntegrationTests(unittest.TestCase):
             self.server.slots.release()
             self.server.slots.release()
 
+    @requires_linux
     def test_slow_header_fragments_release_the_slot_after_total_deadline(self):
         self.server.read_timeout = 0.5
         self.assertTrue(self.server.slots.acquire(False))
@@ -130,6 +132,7 @@ class HttpIntegrationTests(unittest.TestCase):
         finally:
             self.server.slots.release()
 
+    @requires_linux
     def test_authenticated_body_shares_header_deadline(self):
         self.server.read_timeout = 0.6
         dashboard.ALLOW_RESTART = True
@@ -212,6 +215,7 @@ class HttpIntegrationTests(unittest.TestCase):
             self.assertEqual(self.request("GET", "/")[0], 200)
             dashboard.collect.assert_called_once()
 
+    @requires_linux
     def test_credentials_file_requires_private_permissions(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "auth"
@@ -235,6 +239,7 @@ class HttpIntegrationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 dashboard.read_auth_file(str(path))
 
+    @requires_linux
     def test_credentials_reject_symlink(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "auth"

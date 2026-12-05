@@ -1,0 +1,53 @@
+name: Propuesta de mejora
+description: Una idea para el instalador, el panel, el firewall o la documentación
+title: "[mejora] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Antes de proponer un cambio de comportamiento, revisa
+        `docs/decisions/` y el README: puede estar decidido y explicado.
+
+  - type: textarea
+    id: problema
+    attributes:
+      label: Qué problema resuelve
+      description: Descríbelo desde el uso real, no desde la solución.
+    validations:
+      required: true
+
+  - type: textarea
+    id: propuesta
+    attributes:
+      label: Propuesta
+      description: Qué cambiaría y cómo se vería desde fuera.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternativas
+    attributes:
+      label: Alternativas consideradas
+      description: Otras formas de resolverlo y por qué no las prefieres.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Área
+      options:
+        - Instalación
+        - Panel TUI
+        - Panel web
+        - Firewall / seguridad
+        - Unbound
+        - Pi-hole
+        - AdGuard Home
+        - Tailscale
+        - Documentación
+        - Pruebas / CI
+
+  - type: textarea
+    id: riesgo
+    attributes:
+      label: Riesgo
+      description: Qué instalaciones existentes podrían verse afectadas.

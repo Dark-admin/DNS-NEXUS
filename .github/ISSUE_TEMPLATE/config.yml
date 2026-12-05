@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Informe de seguridad privado
+    url: https://github.com/Dark-admin/DNS-NEXUS/security/advisories/new
+    about: No abras una incidencia pública para una vulnerabilidad. Consulta SECURITY.md.
+  - name: Decisiones técnicas
+    url: https://github.com/Dark-admin/DNS-NEXUS/tree/main/docs/decisions
+    about: Revisa el porqué de las decisiones ya tomadas antes de proponer un cambio.

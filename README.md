@@ -26,8 +26,15 @@ DNS-NEXUS continúa el proyecto `Dark-admin/pihole-unbound-manager`, conservando
 su historial y licencia. Los comandos `nexo-dns.sh`, `menu` y las rutas de
 configuración mantienen sus nombres para conservar la compatibilidad.
 
-Decisiones técnicas: [confianza del firewall](docs/decisions/confianza-del-firewall.md)
-y [diagnóstico de rendimiento](docs/decisions/diagnostico-de-rendimiento.md).
+## Documentación
+
+| Documento | Para qué |
+|---|---|
+| [Decisiones técnicas](docs/decisions/README.md) | Por qué el firewall, Unbound y el diagnóstico funcionan así |
+| [Cambios](CHANGELOG.md) | Qué entró en cada versión |
+| [Seguridad](SECURITY.md) | Cómo informar de una vulnerabilidad y cómo desplegar el panel |
+| [Contribuir](CONTRIBUTING.md) | Entorno, comprobaciones y convenciones |
+
 
 Un servidor DNS para tu casa que **bloquea publicidad y rastreo** y que
 **resuelve por su cuenta** preguntando a los servidores raíz (Unbound), en vez de
@@ -73,6 +80,11 @@ Se necesitan Bash, Python 3.8 o posterior y ShellCheck. La CI también prueba
 el firewall real en un namespace aislado y la instalación del menú en un
 runner desechable. Estas pruebas no sustituyen una validación de despliegue
 en el servidor de destino.
+
+`make check` reúne las mismas comprobaciones que la CI. En Windows, la suite
+omite las pruebas que dependen de permisos POSIX y enlaces simbólicos
+(`tests/platform_support.py`); ejecútala en WSL o en un contenedor Linux antes
+de dar un cambio por bueno.
 
 ### Instalar en Linux
 
@@ -134,31 +146,53 @@ También puedes abrir una copia del script directamente:
 sudo bash nexo-dns.sh
 ```
 
-### Actualizar a 4.7
+### Actualizar desde un commit revisado
 
-Extrae `nexo-dns-4.7.zip` junto al script actual y coloca el manifiesto
-`SHA256SUMS-v4.7.txt` en la misma carpeta que el ZIP. Usa el bloque desde esa
-carpeta. Cada comprobación debe terminar bien antes de reemplazar el script.
+La etiqueta histórica `v4.7` es anterior a correcciones y al soporte JSON de
+`main`. Ambos árboles muestran `nexo-dns 4.7`: ese número no permite decidir
+cuál es más reciente. No uses un archivo generado desde esa etiqueta para
+actualizar una copia posterior. Las etiquetas no garantizan que exista una
+release con ZIP y manifiesto publicados.
+
+Prepara una copia nueva, sin reemplazar la que estás usando. Ejecuta este
+bloque en Linux desde una carpeta donde todavía no exista `DNS-NEXUS-revision`:
 
 ```bash
 (
-  set -e
-  release=./nexo-dns-4.7
-  (cd "$release" && sha256sum --strict -c ../SHA256SUMS-v4.7.txt)
-  bash -n "$release/nexo-dns.sh"
-  test "$(bash "$release/nexo-dns.sh" --version)" = 'nexo-dns 4.7'
-  backup=$(mktemp ./nexo-dns.sh.bak.XXXXXX)
-  cp -p -- nexo-dns.sh "$backup"
-  swap=$(mktemp ./.nexo-dns.sh.XXXXXX)
-  trap 'rm -f -- "$swap"' EXIT
-  install -m 755 -- "$release/nexo-dns.sh" "$swap"
-  mv -fT -- "$swap" nexo-dns.sh
+  set -eu
+  git clone --branch main --single-branch https://github.com/Dark-admin/DNS-NEXUS.git DNS-NEXUS-revision
+  cd DNS-NEXUS-revision
+  revision=$(git rev-parse HEAD)
+  git checkout --detach "$revision"
+  printf 'Commit preparado: %s\n' "$revision"
+  bash -n nexo-dns.sh
+  bash -n tests/test_firewall_namespace.sh
+  python3 -m compileall -q dashboard.py tests
+  python3 -m unittest discover -s tests -v
+  shellcheck -S warning nexo-dns.sh tests/test_firewall_namespace.sh
 )
 ```
 
-Después del reemplazo, `sudo bash nexo-dns.sh audit` comprueba el estado.
-Si usas `sudo menú`, ejecuta `sudo bash nexo-dns.sh install-menu` para
-actualizar también el comando instalado.
+Cada comprobación debe terminar correctamente. Comprueba además que la
+[CI](https://github.com/Dark-admin/DNS-NEXUS/actions/workflows/ci.yml) corresponde
+al **commit completo mostrado** y revisa sus cambios y omisiones antes de
+instalarlo. Conserva ese identificador con tu respaldo; no hagas `git pull`
+entre la validación y la instalación. Si tu copia actual contiene cambios
+locales o una rama todavía no fusionada, compara ambos árboles antes de
+sustituirla: `main` podría no incluir esos cambios.
+
+Desde `DNS-NEXUS-revision`, guarda una copia de tu script instalado y ejecuta
+`sudo bash nexo-dns.sh install-menu` para actualizar el acceso `sudo menú`.
+Después, `sudo /usr/local/bin/menu audit` comprueba el estado. Conserva también
+la carpeta anterior si ejecutabas el script directamente. El panel Python se
+actualiza aparte, usando `dashboard.py` de este mismo commit con tus opciones
+habituales; `install-menu` no lo instala ni reinicia.
+
+Si distribuyes un ZIP, créalo desde ese commit revisado y conserva su SHA
+completo junto al archivo. Un manifiesto calculado sobre tu propia extracción
+solo detecta modificaciones posteriores; no autentica por sí mismo el origen
+de la descarga.
+
 `sudo bash nexo-dns.sh firewall` muestra los puertos y redes que se protegerán
 y solicita confirmación antes de actualizar el firewall.
 Revisa las redes de confianza antes de aplicar: un cliente de otra subred
