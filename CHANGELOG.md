@@ -19,6 +19,9 @@
   ejecutan todas.
 - El README gana un índice de documentación y aclara que las etiquetas no
   publican artefactos: el ZIP de actualización se construye desde la etiqueta.
+- Rendimiento del panel: colorear el logotipo ya no lanza un subproceso por
+  carácter. El banner grande pasa de 30 s a 2,3 s en Windows/MSYS y alivia cada
+  redibujado en la Raspberry; la salida es idéntica byte a byte.
 
 ## 4.7
 
