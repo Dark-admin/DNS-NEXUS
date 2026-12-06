@@ -37,6 +37,7 @@ from datetime import datetime, timedelta, timezone
 SUDO = [] if getattr(os, "geteuid", lambda: 1)() == 0 else ["sudo", "-n"]
 
 NEXO_MENU = "/usr/local/bin/menu"
+NEXO_LOCK = "/run/lock/nexo-dns.lock"
 NEXO_CONF = "/etc/nexo-dns.conf"
 UNBOUND_CONF = "/etc/unbound/unbound.conf.d/pi-hole.conf"
 AGH_DIR = "/opt/AdGuardHome"
@@ -492,16 +493,27 @@ def verify(active_engine=None, pport=None, uport=None):
     }
 
 def restart():
-    for service in ("unbound", engine_svc()):
-        try:
+    lock_fd = None
+    try:
+        # Mismo flock que el TUI: adquirirlo antes de leer el motor activo.
+        # Sin soporte o permisos para el bloqueo, no se reinicia nada.
+        import fcntl
+        lock_fd = os.open(NEXO_LOCK, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644)
+        if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+            return False
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for service in ("unbound", engine_svc()):
             result = subprocess.run(SUDO + ["systemctl", "restart", service],
                                     shell=False, capture_output=True, timeout=15,
                                     check=False)
-        except (OSError, subprocess.SubprocessError):
-            return False
-        if result.returncode:
-            return False
-    return True
+            if result.returncode:
+                return False
+        return True
+    except (ImportError, OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
 
 # --- Recoleccion de datos ---
 def collect():
@@ -928,7 +940,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_error(403, "Solicitud rechazada")
                 return
             if not self.server.restart_services():
-                self.send_error(503, "No se pudo reiniciar; revisa los servicios desde el TUI")
+                self.send_error(503, "No se pudo reiniciar: otra operacion, bloqueo sin acceso o fallo del servicio; revisa el TUI")
                 return
             self.send_response(302)
             self.send_header("Location", "/")

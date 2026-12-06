@@ -51,6 +51,76 @@ echo "$FW_V4|$FW_V6"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "192.168.1.0/24|fe80::/10")
 
+    def test_trusted_networks_fails_when_routes_cannot_be_read(self):
+        """Un ip que falla no puede convertirse en «no hay redes privadas»."""
+        result = self.shell('''
+FW_TRUST_CONF=/nonexistent/nexo-test
+ip() { return 1; }
+fw_trusted_networks
+printf 'rc=%s v4=<%s>\\n' "$?" "$FW_V4"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip().splitlines()[-1], "rc=1 v4=<>")
+
+    def test_trusted_networks_accepts_a_vps_without_private_routes(self):
+        """Una lectura correcta sin LAN privada da éxito con FW_V4 vacío."""
+        result = self.shell('''
+FW_TRUST_CONF=/nonexistent/nexo-test
+ip() { printf 'default via 203.0.113.1 dev eth0 proto dhcp src 203.0.113.10 metric 100\\n203.0.113.0/24 dev eth0 proto kernel scope link src 203.0.113.10\\n'; }
+fw_trusted_networks
+printf 'rc=%s v4=<%s>\\n' "$?" "$FW_V4"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "rc=0 v4=<>")
+
+    def test_trusted_networks_accepts_empty_route_output(self):
+        result = self.shell('''
+FW_TRUST_CONF=/nonexistent/nexo-test
+ip() { :; }
+fw_trusted_networks
+printf 'rc=%s v4=<%s>\\n' "$?" "$FW_V4"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "rc=0 v4=<>")
+
+    def test_unreadable_routes_abort_before_writing_or_applying_firewall(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            code = '''
+TEST_DIR="__ROOT__"
+FW_NFT="$TEST_DIR/firewall.nft"
+FW_UNIT="$TEST_DIR/firewall.service"
+FW_TRUST_CONF="$TEST_DIR/trusted"
+FW_NFTABLES_CONF="$TEST_DIR/nftables.conf"
+FW_NFTABLES_LOAD="$TEST_DIR/nftables-nexo.conf"
+FW_NFTABLES_DROPIN="$TEST_DIR/90-nexo-dns.conf"
+BACKUP_ROOT="$TEST_DIR/backups"
+printf 'existing rules\\n' > "$FW_NFT"
+ENGINE=pihole
+ph_get() { echo 80; }
+ip() { return 1; }
+nft() { if [[ "$1" == -f ]]; then touch "$TEST_DIR/applied"; fi; }
+systemctl() { return 0; }
+dns_healthy() { return 0; }
+install_firewall_quiet
+'''.replace("__ROOT__", str(root))
+            result = self.shell(code)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual((root / "firewall.nft").read_text(), "existing rules\n")
+            self.assertFalse((root / "applied").exists())
+            self.assertFalse((root / "backups").exists())
+
+    def test_loopback_and_tailscale_routes_are_not_trusted(self):
+        """Solo la LAN privada real: ni loopback ni la interfaz de Tailscale."""
+        result = self.shell('''
+FW_TRUST_CONF=/nonexistent/nexo-test
+ip() { printf '%s\\n' '127.0.0.0/8 dev lo proto kernel scope link' '100.64.0.0/10 dev tailscale0 scope link' '10.9.0.0/16 dev eth1 proto kernel scope link'; }
+fw_trusted_networks || exit 1
+echo "$FW_V4"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "10.9.0.0/16")
+
     def test_trust_drift_detects_a_stale_subnet_and_the_uncovered_one(self):
         result = self.shell('''
 nft() { printf 'table inet nexo_dns {\\n\\tchain input {\\n\\t\\tip saddr { 192.168.1.0/24 } accept\\n\\t}\\n}\\n'; }
