@@ -62,6 +62,69 @@ printf 'rc=%s v4=<%s>\\n' "$?" "$FW_V4"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip().splitlines()[-1], "rc=1 v4=<>")
 
+    def test_trusted_networks_rejects_failed_awk_including_partial_output(self):
+        for output in ("", "10.9.0.0/16"):
+            with self.subTest(output=output):
+                result = self.shell(r'''
+FW_TRUST_CONF=/nonexistent/nexo-test
+ip() { printf '10.9.0.0/16 dev eth0 scope link\n'; }
+awk() {
+  if [[ "$1" == *tailscale0* ]]; then printf '%s\n' "__OUTPUT__"; return 42; fi
+  command awk "$@"
+}
+fw_trusted_networks
+printf 'rc=%s v4=<%s>\n' "$?" "$FW_V4"
+'''.replace("__OUTPUT__", output))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip().splitlines()[-1], "rc=1 v4=<>")
+
+    def test_explicit_trust_does_not_require_route_commands(self):
+        result = self.shell(r'''
+FW_TRUST_CONF=$(mktemp)
+trap 'rm -f -- "$FW_TRUST_CONF"' EXIT
+ip() { return 42; }
+awk() {
+  if [[ "$1" == *tailscale0* ]]; then return 42; fi
+  command awk "$@"
+}
+printf 'IPV4=10.9.0.0/16\nIPV6=fd42::/64\n' > "$FW_TRUST_CONF"
+fw_trusted_networks || exit 1
+printf '%s|%s\n' "$FW_V4" "$FW_V6"
+printf 'IPV4=\nIPV6=\n' > "$FW_TRUST_CONF"
+fw_trusted_networks || exit 2
+printf '%s|%s\n' "$FW_V4" "$FW_V6"
+printf 'IPV4=invalid\n' > "$FW_TRUST_CONF"
+if fw_trusted_networks; then exit 3; fi
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[:2], ["10.9.0.0/16|fd42::/64", "|"])
+
+    def test_failed_awk_aborts_before_firewall_side_effects(self):
+        result = self.shell(r'''
+TEST_DIR=$(mktemp -d)
+trap 'rm -rf -- "$TEST_DIR"' EXIT
+FW_TRUST_CONF="$TEST_DIR/trusted"
+FW_NFT="$TEST_DIR/firewall.nft"
+printf 'existing rules\n' > "$FW_NFT"
+need() { :; }
+engine_fw_ports() { FW_TCP=53; FW_UDP=53; }
+ip() { printf '10.9.0.0/16 dev eth0 scope link\n'; }
+awk() {
+  if [[ "$1" == *tailscale0* ]]; then printf '10.9.0.0/16\n'; return 42; fi
+  command awk "$@"
+}
+dns_healthy() { touch "$TEST_DIR/side-effect"; return 1; }
+install() { touch "$TEST_DIR/side-effect"; return 1; }
+nft() { touch "$TEST_DIR/side-effect"; return 1; }
+systemctl() { touch "$TEST_DIR/side-effect"; return 1; }
+for mode in apply prepare; do
+  if install_firewall_quiet "$mode"; then exit 1; fi
+  [[ ! -e "$TEST_DIR/side-effect" ]] || exit 2
+  [[ "$(cat "$FW_NFT")" == 'existing rules' ]] || exit 3
+done
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_trusted_networks_accepts_a_vps_without_private_routes(self):
         """Una lectura correcta sin LAN privada da éxito con FW_V4 vacío."""
         result = self.shell('''

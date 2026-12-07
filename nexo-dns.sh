@@ -4071,12 +4071,15 @@ fw_trusted_networks() {
     # parecía una red sin LAN privada y el firewall podía excluir a los clientes.
     routes=$(ip -4 route show scope link 2>/dev/null) || {
       err "No se pudieron leer las rutas IPv4 conectadas"; return 1; }
+    # Comprueba awk antes de consumir su salida, que puede estar incompleta.
+    routes=$(awk '$2=="dev" && $3!="tailscale0" {print $1}' <<<"$routes") || {
+      err "No se pudieron procesar las rutas IPv4 conectadas"; return 1; }
     while read -r net; do
       addr=${net%/*}
       is_private_ip "$addr" || continue
       [[ "$addr" == 100.* || "$addr" == 127.* ]] && continue
       FW_V4="${FW_V4:+$FW_V4, }$net"
-    done <<<"$(awk '$2=="dev" && $3!="tailscale0" {print $1}' <<<"$routes")"
+    done <<<"$routes"
   fi
   local -a nets
   read -ra nets <<<"${FW_V4//,/ }"
