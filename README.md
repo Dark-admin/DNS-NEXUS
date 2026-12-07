@@ -708,7 +708,13 @@ sudo python3 dashboard.py --port 8080 --auth-file /etc/nexo-dashboard.auth
 
 Muestra estado de servicios, dominios bloqueados y listas activas. Es de
 solo lectura por defecto; `--allow-restart` habilita explícitamente el botón y
-la acción de reinicio. Por defecto escucha solo en `127.0.0.1`; una escucha en
+la acción de reinicio. Cada reinicio toma primero el bloqueo `/run/lock/nexo-dns.lock`,
+compartido con el TUI y otras instancias del panel. Si está ocupado o el
+proceso no puede abrirlo, devuelve HTTP 503 sin reiniciar servicios. Para usar
+`--allow-restart`, ejecuta el panel con los permisos del ejemplo (`sudo`);
+el modo de solo lectura no necesita acceder a ese bloqueo.
+
+Por defecto escucha solo en `127.0.0.1`; una escucha en
 una IP de red **exige autenticación** (`--auth-file` o `--auth`). Si se intenta abrir fuera
 de localhost sin contraseña, el panel se niega a arrancar. Existe
 `--allow-unauthenticated` para laboratorios aislados, pero no se recomienda.

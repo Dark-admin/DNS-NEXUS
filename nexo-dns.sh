@@ -4060,19 +4060,23 @@ engine_fw_ports() {
 fw_trusted_networks() {
   # Lista explícita opcional, nunca source: un dato no puede ejecutar órdenes root.
   FW_V4=""; FW_V6="fe80::/10"
-  local key value net addr prefix settings
+  local key value net addr prefix settings routes
   if [[ -f "$FW_TRUST_CONF" ]]; then
     settings=$(conf_assignments "$FW_TRUST_CONF") || return 1
     while IFS='=' read -r key value; do
       case "$key" in IPV4) FW_V4="$value" ;; IPV6) FW_V6="$value" ;; esac
     done <<<"$settings"
   else
+    # La sustitución de proceso ocultaba el estado de ip: una lectura fallida
+    # parecía una red sin LAN privada y el firewall podía excluir a los clientes.
+    routes=$(ip -4 route show scope link 2>/dev/null) || {
+      err "No se pudieron leer las rutas IPv4 conectadas"; return 1; }
     while read -r net; do
       addr=${net%/*}
       is_private_ip "$addr" || continue
       [[ "$addr" == 100.* || "$addr" == 127.* ]] && continue
       FW_V4="${FW_V4:+$FW_V4, }$net"
-    done < <(ip -4 route show scope link 2>/dev/null | awk '$2=="dev" && $3!="tailscale0" {print $1}')
+    done <<<"$(awk '$2=="dev" && $3!="tailscale0" {print $1}' <<<"$routes")"
   fi
   local -a nets
   read -ra nets <<<"${FW_V4//,/ }"
