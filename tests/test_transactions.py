@@ -344,6 +344,35 @@ switch_engine
         self.assertEqual(self.state("AdGuardHome"), (False, False))
         self.assertIn("upstream_dns_file", (self.path / "AdGuardHome.yaml").read_text())
 
+    def test_failed_switch_save_restores_existing_adguard_setup_guard(self):
+        result = self.shell(r'''
+agh_prepare_setup || exit 99
+cp "$AGH_SETUP_DROPIN" "$TEST_DIR/previous-guard" &&
+  mkdir "$TEST_DIR/snapshot" &&
+  cp "$AGH_YAML" "$CONF" "$PIHOLE_TOML" "$TEST_DIR/snapshot/" || exit 99
+backup_now() { printf '%s\n' "$TEST_DIR/snapshot"; }
+dns_healthy() { return 0; }
+save_conf() {
+  [[ ! -e "$AGH_SETUP_DROPIN" ]] && systemctl is-active --quiet "$AGH_SVC" || return 1
+  touch "$TEST_DIR/attempted-save"
+  printf 'ENGINE=adguard\n' > "$CONF"
+  return 1
+}
+switch_engine
+''')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertTrue((self.path / "attempted-save").is_file(), result.stdout)
+        guard = self.path / "AdGuardHome.service.d/99-nexo-setup.conf"
+        self.assertTrue(guard.is_file(), result.stdout + result.stderr)
+        self.assertEqual(guard.read_bytes(), (self.path / "previous-guard").read_bytes())
+        snapshot = self.path / "snapshot"
+        self.assertEqual((self.path / "AdGuardHome.yaml").read_bytes(),
+                         (snapshot / "AdGuardHome.yaml").read_bytes())
+        self.assertEqual((self.path / "nexo-dns.conf").read_bytes(),
+                         (snapshot / "nexo-dns.conf").read_bytes())
+        self.assertEqual(self.state("pihole-FTL"), (True, False))
+        self.assertEqual(self.state("AdGuardHome"), (False, False))
+
     def test_failed_adguard_dns_port_start_rolls_back(self):
         result = self.shell(r'''
 ENGINE=adguard

@@ -2103,6 +2103,10 @@ dns_switch_engine() {
   dns_touch_service "$old_svc"
   stop_engine_svc "$old_svc" || return 1
   ENGINE="$target"
+  if [[ "$target" == adguard ]] && agh_setup_owned; then
+    # La activación retira la protección antes de guardar la configuración.
+    txn_agh_setup=1
+  fi
   dns_activate_engine || return 1
   ok "Motor activo: $(engine_name)"
 }
