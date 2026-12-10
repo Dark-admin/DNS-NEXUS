@@ -520,16 +520,31 @@ Para medir desde otro equipo de tu LAN, sustituye la IP del ejemplo por la de
 tu filtro. El corpus admite hasta 50 pares `dominio tipo` con `A`, `AAAA`,
 `HTTPS` o `SVCB`, uno por línea, incluso con finales de línea de Windows.
 Admite nombres de servicio como `_dns.resolver.arpa. SVCB`.
-`first_pass` usa la caché existente y `repeat` repite el corpus. El comando
-informa p50, p95, p99, respuestas cronometradas, fallos y muestras omitidas.
+`first_pass` usa la caché existente (no es una medición en frío) y `repeat`
+repite el corpus. El comando informa p50, p95, p99, respuestas cronometradas,
+fallos y muestras omitidas.
 `--microseconds` requiere un `dig` que admita `-u`. En JSON usa
 `p50_us`, `p95_us` y `p99_us`. Sin la opción, conserva los campos en milisegundos.
 `ede_stale` cuenta las respuestas que el servidor marcó como vencidas con EDE
 3 o 19. Un cero solo significa que no se observó esa marca.
 
-Cada fase está acotada y deja la caché en servicio. Para medir en
-frío, usa instancias nuevas en un entorno de pruebas. Compara cada capa por
-separado para evitar que una caliente a la otra.
+Cada fase está acotada y deja la caché en servicio. Para medir en frío, usa
+instancias nuevas en un entorno de pruebas. Al medir ambas capas, el filtro se
+ejecuta primero y, si reenvía a Unbound, puede calentar su caché;
+`unbound/first_pass` tampoco es frío. Para comparar capas, mide cada una por
+separado.
+
+Los percentiles son nearest-rank. Con 1–19 muestras cronometradas, `p95` y
+`p99` coinciden con el máximo; con 20–99 solo `p99`. Llegar a 20 o 100 muestras
+hace que el rango ya no obligue a tomar la posición máxima, pero el valor aún
+puede igualar al máximo por empates: no garantiza estabilidad. Con cero muestras
+no hay percentiles interpretables y `p50`, `p95` y `p99` valen `null`.
+
+Cada fase incluye un array `warnings` con los avisos de su tamaño de muestra.
+El objeto raíz incluye otro array `warnings` con la semántica de `first_pass` y
+del orden de capas. Son campos aditivos: las claves, los valores, las unidades,
+el orden de las consultas y los códigos de salida anteriores no cambian. En
+consola, los avisos de tamaño de muestra se imprimen después de cada fase.
 
 En laboratorio, `sudo bash nexo-dns.sh optimize --referral standard` deja que
 Unbound use el comportamiento estándar de referrals, con DNSSEC activo.
