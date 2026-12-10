@@ -24,6 +24,10 @@
 - Rendimiento del panel: colorear el logotipo ya no lanza un subproceso por
   carácter. El banner grande pasa de 30 s a 2,3 s en Windows/MSYS y alivia cada
   redibujado en la Raspberry; la salida es idéntica byte a byte.
+- `bench` advierte en consola y JSON que `first_pass` no es una medición en
+  frío, que el filtro puede calentar Unbound al medir ambas capas y que p95 con
+  1–19 muestras o p99 con 1–99 coinciden con el máximo. Añade arrays
+  `warnings` aditivos sin cambiar claves, unidades ni códigos de salida.
 
 ## 4.7
 

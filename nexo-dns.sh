@@ -3360,6 +3360,34 @@ health_check() {
   (( fails == 0 ))
 }
 
+# Los percentiles se calculan por nearest-rank. Con 1–19 muestras el p95
+# coincide con el máximo y con 1–99 el p99 también: son límites del método,
+# no una prueba de estabilidad. Cero muestras no permiten interpretar ninguno.
+bench_sample_warnings() {
+  local samples=${1:-0} muestras="muestras cronometradas"
+  (( samples == 1 )) && muestras="muestra cronometrada"
+  BENCH_SAMPLE_WARNINGS=()
+  if (( samples == 0 )); then
+    BENCH_SAMPLE_WARNINGS+=("Sin muestras cronometradas: no hay percentiles interpretables.")
+  elif (( samples <= 19 )); then
+    BENCH_SAMPLE_WARNINGS+=("$samples $muestras: con nearest-rank p95 es el máximo (1–19); alcanzar ese límite no garantiza estabilidad.")
+  elif (( samples <= 99 )); then
+    BENCH_SAMPLE_WARNINGS+=("$samples $muestras: con nearest-rank p99 es el máximo (1–99); alcanzar ese límite no garantiza estabilidad.")
+  fi
+}
+
+# Convierte los avisos en un array JSON sin abrir una subshell: el resultado
+# queda en BENCH_JSON_WARNINGS. Solo se añaden comillas y comas entre items.
+bench_json_warnings() {
+  local item
+  BENCH_JSON_WARNINGS=""
+  for item; do
+    item=${item//\\/\\\\}
+    item=${item//\"/\\\"}
+    BENCH_JSON_WARNINGS+="${BENCH_JSON_WARNINGS:+,}\"$item\""
+  done
+}
+
 # `dig` mide el intercambio DNS. El primer pase refleja la caché que ya
 # existe y las repeticiones permiten observar el comportamiento en caliente.
 bench_phase() {
@@ -3402,15 +3430,26 @@ bench_phase() {
     read -r p50 p95 p99 < <(printf '%s\n' "${times[@]}" | sort -n | awk '
       {values[NR]=$1} END {print values[int((NR*50+99)/100)], values[int((NR*95+99)/100)], values[int((NR*99+99)/100)]}')
   fi
+  local -a notes=()
+  local warnings_json="" note
+  bench_sample_warnings "$noerror"
+  (( ${#BENCH_SAMPLE_WARNINGS[@]} )) && notes=("${BENCH_SAMPLE_WARNINGS[@]}")
+  if (( ${#notes[@]} )); then
+    bench_json_warnings "${notes[@]}"
+    warnings_json=$BENCH_JSON_WARNINGS
+  fi
   if (( json )); then
-    printf '{"layer":"%s","server":"%s","port":%s,"phase":"%s","queries":%s,"noerror":%s,"nodata":%s,"nxdomain":%s,"servfail":%s,"timeout":%s,"other":%s,"skipped":%s,"timed_samples":%s,"ede_stale":%s,"p50_%s":%s,"p95_%s":%s,"p99_%s":%s}' \
+    printf '{"layer":"%s","server":"%s","port":%s,"phase":"%s","queries":%s,"noerror":%s,"nodata":%s,"nxdomain":%s,"servfail":%s,"timeout":%s,"other":%s,"skipped":%s,"timed_samples":%s,"ede_stale":%s,"p50_%s":%s,"p95_%s":%s,"p99_%s":%s,"warnings":[%s]}' \
       "$layer" "$server" "$port" "$phase" "$total" "$noerror" "$nodata" "$nxdomain" "$servfail" "$timeout" "$other" "$skipped" \
-      "$noerror" "$ede_stale" "$units" "$p50" "$units" "$p95" "$units" "$p99"
+      "$noerror" "$ede_stale" "$units" "$p50" "$units" "$p95" "$units" "$p99" "$warnings_json"
   else
     printf '%s %s:%s · %s · %s/%s útiles · p50/p95/p99 %s/%s/%s %s\n' \
       "$layer" "$server" "$port" "$phase" "$noerror" "$total" "${p50/null/-}" "${p95/null/-}" "${p99/null/-}" "$units"
     printf '  NODATA/bloqueo=%s NXDOMAIN=%s SERVFAIL=%s sin respuesta=%s otros=%s omitidas=%s marcadas vencidas por EDE=%s\n' \
       "$nodata" "$nxdomain" "$servfail" "$timeout" "$other" "$skipped" "$ede_stale"
+    if (( ${#notes[@]} )); then
+      for note in "${notes[@]}"; do warn "$note"; done
+    fi
   fi
   (( noerror > 0 ))
 }
@@ -3458,7 +3497,14 @@ bench_dns() {
     pairs=('example.com A' 'wikipedia.org A' 'cloudflare.com AAAA' 'iana.org A')
   fi
   (( ${#pairs[@]} )) || { err "El corpus no contiene consultas" >&2; return 2; }
-  if (( ! json )); then info "first_pass usa la caché existente. repeat repite las mismas consultas."; fi
+  local -a global_warnings=("first_pass usa la caché existente; no es una medición en frío.")
+  if (( ${#layers[@]} > 1 )); then
+    global_warnings+=("Se miden ambas capas: el filtro va primero y, si reenvía a Unbound, puede calentar su caché; unbound/first_pass no es una medición en frío.")
+  fi
+  if (( ! json )); then
+    info "${global_warnings[0]} repeat repite las mismas consultas."
+    (( ${#global_warnings[@]} > 1 )) && warn "${global_warnings[1]}"
+  fi
   for layer in "${layers[@]}"; do
     if [[ "$layer" == filter ]]; then port=$((10#$filter_port)); else port=$((10#$unbound_port)); fi
     for phase in first_pass repeat; do
@@ -3468,8 +3514,11 @@ bench_dns() {
     done
   done
   if (( json )); then
-    (IFS=,; printf '{"version":"%s","cache_flushed":false,"pairs":%d,"results":[%s]}\n' \
-      "$NEXO_VERSION" "${#pairs[@]}" "${results[*]}")
+    local warnings_json=""
+    bench_json_warnings "${global_warnings[@]}"
+    warnings_json=$BENCH_JSON_WARNINGS
+    (IFS=,; printf '{"version":"%s","cache_flushed":false,"pairs":%d,"results":[%s],"warnings":[%s]}\n' \
+      "$NEXO_VERSION" "${#pairs[@]}" "${results[*]}" "$warnings_json")
   fi
   (( failed == 0 ))
 }

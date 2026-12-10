@@ -33,12 +33,26 @@ cuando Pi-hole es el motor activo; con AdGuard termina sin cambiar su configurac
 Se descartaron la optimización automática durante la medición y un monitor
 permanente: el objetivo es obtener evidencia antes de decidir un cambio.
 
+## Lectura de los percentiles de `bench`
+
+`bench` calcula p50/p95/p99 por nearest-rank y explicita sus límites. Con 1–19
+muestras cronometradas, p95 coincide con el máximo; con 1–99, p99 también. Cero
+muestras no permiten interpretar ningún percentil. Alcanzar 20 o 100 muestras
+evita ese empate con el máximo, pero no demuestra estabilidad.
+
+Los avisos de tamaño de muestra se emiten por capa y fase en consola y en un
+array `warnings` por resultado; la raíz del JSON añade otro `warnings` con la
+caché de `first_pass` y el orden de capas. El cambio es aditivo: no altera
+claves, valores, unidades, consultas ni códigos de salida existentes.
+
 ## Implementación y pruebas
 
 - [Script](../../nexo-dns.sh): `pihole_perf_diagnostic`,
   `pihole_perf_last_window` y `pihole_perf_parse`.
 - [Pruebas DNS](../../tests/test_dns_tools.py): restauración del ajuste,
   errores de recolección/restauración, motor no aplicable y métricas mal formadas.
+- [Pruebas de bench](../../tests/test_dns_tools.py): una y ambas capas, cero
+  muestras, límites 19/20 y 99/100, consola y JSON.
 - [Uso y límites](../../README.md#diagnosticar-el-rendimiento-de-pi-hole).
 
 Origen: [PR original #17](https://github.com/Dark-admin/pihole-unbound-manager/pull/17).

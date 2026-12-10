@@ -222,6 +222,140 @@ bench_dns --json --names "$TEST_NAMES"
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn('unexpected query', result.stdout)
 
+    def bench_sample_warnings(self, samples):
+        return self.shell(r'''
+bench_sample_warnings "$TEST_SAMPLES"
+printf '%s\n' "${BENCH_SAMPLE_WARNINGS[@]}"
+''', TEST_SAMPLES=str(samples)).stdout
+
+    def test_bench_nearest_rank_p95_boundary_19_20(self):
+        nineteen = self.bench_sample_warnings(19)
+        twenty = self.bench_sample_warnings(20)
+        self.assertIn('p95 es el máximo', nineteen)
+        self.assertNotIn('p95', twenty)
+        self.assertIn('p99 es el máximo', twenty)
+        self.assertIn('no garantiza estabilidad', twenty)
+
+    def test_bench_nearest_rank_p99_boundary_99_100(self):
+        ninety_nine = self.bench_sample_warnings(99)
+        hundred = self.bench_sample_warnings(100)
+        self.assertIn('p99 es el máximo', ninety_nine)
+        self.assertEqual(hundred.strip(), '')
+        self.assertIn('no hay percentiles interpretables', self.bench_sample_warnings(0))
+
+    def test_bench_twenty_samples_reports_timed_samples_and_p99_limit(self):
+        result = self.shell(r'''
+sleep() { :; }
+dns_query() {
+  local sample=${3#q}
+  printf ';; ->>HEADER<<- status: NOERROR\n'
+  printf ';; Query time: %s msec\n' "${sample%%.*}"
+  printf 'example.com. 60 IN A 192.0.2.1\n'
+}
+dns_rcode() { printf 'NOERROR\n'; }
+dns_answer_has_record() { return 0; }
+pairs=()
+for ((i = 1; i <= 20; i++)); do pairs+=("q$i.example A"); done
+bench_phase 1 filter 127.0.0.1 53 repeat 1 ms "${pairs[@]}"
+''')
+        report = json.loads(result.stdout)
+        self.assertEqual(report['timed_samples'], 20)
+        self.assertEqual(report['p95_ms'], 19)
+        self.assertEqual(report['p99_ms'], 20)
+        self.assertTrue(any('p99 es el máximo' in warning for warning in report['warnings']))
+
+    def test_bench_json_warns_first_pass_cache_and_small_sample_percentiles(self):
+        with tempfile.TemporaryDirectory() as folder:
+            names = Path(folder, 'names')
+            names.write_text('example.com A\n', encoding='ascii')
+            result = self.shell(r'''
+dig() {
+  printf ';; ->>HEADER<<- status: NOERROR\n'
+  printf 'example.com. 60 IN A 192.0.2.1\n;; Query time: 12 msec\n'
+}
+sleep() { :; }
+bench_dns --json --layer filter --samples 1 --names "$TEST_NAMES"
+''', TEST_NAMES=str(names))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        report = json.loads(result.stdout)
+        self.assertTrue(any('first_pass' in warning and 'frío' in warning
+                            for warning in report['warnings']))
+        self.assertTrue(any('p95 es el máximo' in warning
+                            for warning in report['results'][0]['warnings']))
+
+    def test_bench_json_warns_only_when_both_layers_are_measured(self):
+        with tempfile.TemporaryDirectory() as folder:
+            names = Path(folder, 'names')
+            names.write_text('example.com A\n', encoding='ascii')
+            script = r'''
+dig() {
+  printf ';; ->>HEADER<<- status: NOERROR\n'
+  printf 'example.com. 60 IN A 192.0.2.1\n;; Query time: 5 msec\n'
+}
+sleep() { :; }
+args=(--json --samples 1 --names "$TEST_NAMES")
+[[ -z "${TEST_LAYER:-}" ]] || args+=(--layer "$TEST_LAYER")
+bench_dns "${args[@]}"
+'''
+            both = self.shell(script, TEST_NAMES=str(names))
+            filtered = self.shell(script, TEST_NAMES=str(names), TEST_LAYER='filter')
+            unbound = self.shell(script, TEST_NAMES=str(names), TEST_LAYER='unbound')
+        both = json.loads(both.stdout)
+        filtered = json.loads(filtered.stdout)
+        unbound = json.loads(unbound.stdout)
+        self.assertTrue(any('ambas capas' in warning and 'calentar' in warning
+                            for warning in both['warnings']))
+        self.assertFalse(any('ambas capas' in warning for warning in filtered['warnings']))
+        self.assertFalse(any('ambas capas' in warning for warning in unbound['warnings']))
+
+    def test_bench_zero_timed_samples_reports_no_interpretable_percentiles(self):
+        with tempfile.TemporaryDirectory() as folder:
+            names = Path(folder, 'names')
+            names.write_text('example.com A\n', encoding='ascii')
+            script = r'''
+dig() { printf ';; ->>HEADER<<- status: NXDOMAIN\n'; }
+sleep() { :; }
+bench_dns --layer filter --samples 1 --names "$TEST_NAMES"
+'''
+            result = self.shell(script, TEST_NAMES=str(names))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('no hay percentiles interpretables', result.stdout)
+
+    def test_bench_zero_timed_samples_keeps_json_pure_and_null_percentiles(self):
+        with tempfile.TemporaryDirectory() as folder:
+            names = Path(folder, 'names')
+            names.write_text('example.com A\n', encoding='ascii')
+            result = self.shell(r'''
+dig() { printf ';; ->>HEADER<<- status: NXDOMAIN\n'; }
+sleep() { :; }
+bench_dns --json --layer filter --samples 1 --names "$TEST_NAMES"
+''', TEST_NAMES=str(names))
+        self.assertNotEqual(result.returncode, 0)
+        report = json.loads(result.stdout)
+        for phase in report['results']:
+            self.assertEqual(phase['timed_samples'], 0)
+            self.assertIsNone(phase['p50_ms'])
+            self.assertIsNone(phase['p95_ms'])
+            self.assertIsNone(phase['p99_ms'])
+            self.assertTrue(any('no hay percentiles interpretables' in warning
+                                for warning in phase['warnings']))
+
+    def test_bench_console_prints_cache_and_sample_warnings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            names = Path(folder, 'names')
+            names.write_text('example.com A\n', encoding='ascii')
+            result = self.shell(r'''
+dig() {
+  printf ';; ->>HEADER<<- status: NOERROR\n'
+  printf 'example.com. 60 IN A 192.0.2.1\n;; Query time: 12 msec\n'
+}
+sleep() { :; }
+bench_dns --layer filter --samples 1 --names "$TEST_NAMES"
+''', TEST_NAMES=str(names))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn('no es una medición en frío', result.stdout)
+        self.assertIn('p95 es el máximo', result.stdout)
+
     def test_unbound_standard_referral_profile_keeps_dnssec(self):
         with tempfile.TemporaryDirectory() as folder:
             conf = Path(folder, 'unbound.conf')
