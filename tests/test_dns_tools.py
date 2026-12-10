@@ -228,20 +228,49 @@ bench_sample_warnings "$TEST_SAMPLES"
 printf '%s\n' "${BENCH_SAMPLE_WARNINGS[@]}"
 ''', TEST_SAMPLES=str(samples)).stdout
 
+    def bench_phase_sized(self, samples, json_mode):
+        return self.shell(r'''
+sleep() { :; }
+dns_query() {
+  local sample=${3#q}
+  printf ';; ->>HEADER<<- status: NOERROR\n'
+  printf ';; Query time: %s msec\n' "${sample%%.*}"
+  printf 'example.com. 60 IN A 192.0.2.1\n'
+}
+dns_rcode() { printf 'NOERROR\n'; }
+dns_answer_has_record() { return 0; }
+pairs=()
+for ((i = 1; i <= TEST_SAMPLES; i++)); do pairs+=("q$i.example A"); done
+bench_phase "$TEST_JSON" filter 127.0.0.1 53 repeat 1 ms "${pairs[@]}"
+''', TEST_SAMPLES=str(samples), TEST_JSON='1' if json_mode else '0')
+
     def test_bench_nearest_rank_p95_boundary_19_20(self):
         nineteen = self.bench_sample_warnings(19)
         twenty = self.bench_sample_warnings(20)
         self.assertIn('p95 es el máximo', nineteen)
+        self.assertIn('p99 es el máximo', nineteen)
         self.assertNotIn('p95', twenty)
         self.assertIn('p99 es el máximo', twenty)
         self.assertIn('no garantiza estabilidad', twenty)
 
+    def test_bench_warns_p95_and_p99_for_nineteen_samples_in_json_and_console(self):
+        report = json.loads(self.bench_phase_sized(19, True).stdout)
+        self.assertTrue(any('p95 es el máximo' in warning for warning in report['warnings']))
+        self.assertTrue(any('p99 es el máximo' in warning for warning in report['warnings']))
+        console = self.bench_phase_sized(19, False).stdout
+        self.assertIn('p95 es el máximo', console)
+        self.assertIn('p99 es el máximo', console)
+
     def test_bench_nearest_rank_p99_boundary_99_100(self):
         ninety_nine = self.bench_sample_warnings(99)
         hundred = self.bench_sample_warnings(100)
+        zero = self.bench_sample_warnings(0)
         self.assertIn('p99 es el máximo', ninety_nine)
+        self.assertNotIn('p95', ninety_nine)
         self.assertEqual(hundred.strip(), '')
-        self.assertIn('no hay percentiles interpretables', self.bench_sample_warnings(0))
+        self.assertIn('no hay percentiles interpretables', zero)
+        self.assertNotIn('p95', zero)
+        self.assertNotIn('p99', zero)
 
     def test_bench_twenty_samples_reports_timed_samples_and_p99_limit(self):
         result = self.shell(r'''
@@ -281,6 +310,8 @@ bench_dns --json --layer filter --samples 1 --names "$TEST_NAMES"
         self.assertTrue(any('first_pass' in warning and 'frío' in warning
                             for warning in report['warnings']))
         self.assertTrue(any('p95 es el máximo' in warning
+                            for warning in report['results'][0]['warnings']))
+        self.assertTrue(any('p99 es el máximo' in warning
                             for warning in report['results'][0]['warnings']))
 
     def test_bench_json_warns_only_when_both_layers_are_measured(self):
@@ -355,6 +386,7 @@ bench_dns --layer filter --samples 1 --names "$TEST_NAMES"
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn('no es una medición en frío', result.stdout)
         self.assertIn('p95 es el máximo', result.stdout)
+        self.assertIn('p99 es el máximo', result.stdout)
 
     def test_unbound_standard_referral_profile_keeps_dnssec(self):
         with tempfile.TemporaryDirectory() as folder:

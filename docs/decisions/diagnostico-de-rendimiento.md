@@ -36,9 +36,10 @@ permanente: el objetivo es obtener evidencia antes de decidir un cambio.
 ## Lectura de los percentiles de `bench`
 
 `bench` calcula p50/p95/p99 por nearest-rank y explicita sus límites. Con 1–19
-muestras cronometradas, p95 coincide con el máximo; con 1–99, p99 también. Cero
-muestras no permiten interpretar ningún percentil. Alcanzar 20 o 100 muestras
-evita ese empate con el máximo, pero no demuestra estabilidad.
+muestras cronometradas, p95 y p99 coinciden con el máximo; con 20–99 solo p99.
+Cero muestras no permiten interpretar ningún percentil. Al llegar a 20 o 100
+muestras el rango deja de obligar a tomar la posición máxima, pero un empate
+puede igualar el valor máximo; no demuestra estabilidad.
 
 Los avisos de tamaño de muestra se emiten por capa y fase en consola y en un
 array `warnings` por resultado; la raíz del JSON añade otro `warnings` con la

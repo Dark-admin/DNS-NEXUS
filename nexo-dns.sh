@@ -3369,10 +3369,13 @@ bench_sample_warnings() {
   BENCH_SAMPLE_WARNINGS=()
   if (( samples == 0 )); then
     BENCH_SAMPLE_WARNINGS+=("Sin muestras cronometradas: no hay percentiles interpretables.")
-  elif (( samples <= 19 )); then
-    BENCH_SAMPLE_WARNINGS+=("$samples $muestras: con nearest-rank p95 es el máximo (1–19); alcanzar ese límite no garantiza estabilidad.")
-  elif (( samples <= 99 )); then
-    BENCH_SAMPLE_WARNINGS+=("$samples $muestras: con nearest-rank p99 es el máximo (1–99); alcanzar ese límite no garantiza estabilidad.")
+  else
+    if (( samples <= 19 )); then
+      BENCH_SAMPLE_WARNINGS+=("$samples $muestras: con nearest-rank p95 es el máximo (1–19); a partir de 20 el rango ya no obliga a la posición máxima, pero un empate aún puede igualarlo y no garantiza estabilidad.")
+    fi
+    if (( samples <= 99 )); then
+      BENCH_SAMPLE_WARNINGS+=("$samples $muestras: con nearest-rank p99 es el máximo (1–99); a partir de 100 el rango ya no obliga a la posición máxima, pero un empate aún puede igualarlo y no garantiza estabilidad.")
+    fi
   fi
 }
 

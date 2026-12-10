@@ -534,10 +534,11 @@ ejecuta primero y, si reenvía a Unbound, puede calentar su caché;
 `unbound/first_pass` tampoco es frío. Para comparar capas, mide cada una por
 separado.
 
-Los percentiles son nearest-rank. Con 1–19 muestras cronometradas, `p95` es el
-máximo; con 1–99, `p99` es el máximo. Llegar a 20 o 100 muestras solo evita ese
-empate con el máximo: no garantiza estabilidad. Con cero muestras no hay
-percentiles interpretables y `p50`, `p95` y `p99` valen `null`.
+Los percentiles son nearest-rank. Con 1–19 muestras cronometradas, `p95` y
+`p99` coinciden con el máximo; con 20–99 solo `p99`. Llegar a 20 o 100 muestras
+hace que el rango ya no obligue a tomar la posición máxima, pero el valor aún
+puede igualar al máximo por empates: no garantiza estabilidad. Con cero muestras
+no hay percentiles interpretables y `p50`, `p95` y `p99` valen `null`.
 
 Cada fase incluye un array `warnings` con los avisos de su tamaño de muestra.
 El objeto raíz incluye otro array `warnings` con la semántica de `first_pass` y
