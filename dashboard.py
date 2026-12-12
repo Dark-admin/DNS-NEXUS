@@ -263,7 +263,7 @@ def unbound_port():
 
 def pihole_port():
     port = conf_value("PIHOLE_PORT")
-    return port if port.isdigit() else "53"
+    return str(int(port)) if re.fullmatch(r"[0-9]{1,5}", port) and 1 <= int(port) <= 65535 else "53"
 
 
 def public_ipv4(value):
@@ -330,12 +330,12 @@ def count_gravity(active_engine=None):
                         if line and line[0] not in "!#":
                             total += 1
         except OSError:
-            return "0"
+            return "?"
         return str(total)
     return run(SUDO + [
         "pihole-FTL", "sqlite3", "/etc/pihole/gravity.db",
         "SELECT COUNT(*) FROM gravity;",
-    ]).strip() or "0"
+    ]).strip() or "?"
 
 def list_adlists(active_engine=None):
     if (active_engine or engine()) == "adguard":
@@ -362,18 +362,20 @@ def list_adlists(active_engine=None):
                         if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
                             value = value[1:-1]
                         entry[key] = value
-        except OSError:
-            return []
+        except (OSError, UnicodeError):
+            return None
         return ["{}|{}".format(row.get("name") or row["url"], row["url"])
                 for row in filters if row.get("url")]
     try:
-        sql = "SELECT COALESCE(NULLIF(comment,''), address, '?') || '|' || COALESCE(address, '?') FROM adlist;"
+        sql = ("SELECT 'NEXO_LISTS' UNION ALL SELECT "
+               "COALESCE(NULLIF(comment,''), address, '?') || '|' || COALESCE(address, '?') FROM adlist;")
         raw = run(SUDO + [
             "pihole-FTL", "sqlite3", "/etc/pihole/gravity.db", sql,
         ]).strip()
-        return [r for r in raw.splitlines() if r]
+        lines = raw.splitlines()
+        return lines[1:] if lines and lines[0] == "NEXO_LISTS" else None
     except Exception:
-        return []
+        return None
 
 def listening_sockets():
     output = run(SUDO + ["ss", "-H", "-lntup"])
@@ -537,6 +539,9 @@ def collect():
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "engine": active_engine,
         "engine_label": engine_label(active_engine),
+        "filter_port": pport,
+        "unbound_port": uport,
+        "from_menu": status is not None,
         "pihole": filter_active,
         "unbound": unbound_active,
         "dns_pihole": dns_filter,
@@ -549,116 +554,171 @@ def collect():
 
 # --- HTML / CSS ---
 CSS = """
-:root{
-  --bg:#0d1117; --panel:#161b22; --panel2:#21262d; --line:#30363d;
-  --green:#22c55e; --red:#ef4444; --yellow:#facc15; --text:#f1f5f9; --muted:#94a3b8;
-  --cyan:#22d3ee; --indigo:#6366f1; --coral:#f43f5e; --adguard:#67b279;
-  --accent:var(--coral); --accent-soft:rgba(244,63,94,.2);
+:root{color-scheme:dark;--bg:#0a111d;--surface:#111e2e;--edge:#29394d;--text:#eff5fd;
+--muted:#adc0d5;--blue:#6cdaf4;--filter:#ff8692;--ok:#63e6b0;--bad:#ff909e;--warn:#ffd084}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 "Segoe UI",system-ui,sans-serif}
+.engine-adguard{--filter:#82df95}
+main{max-width:1140px;margin:auto;padding:28px 28px 44px}
+header,.row,.item,.pair,footer,.controls{display:flex;align-items:center;gap:12px}
+header,.row,.item,footer{justify-content:space-between}
+header{border-bottom:1px solid var(--edge);padding-bottom:20px}
+h1,h2,h3,p{margin:0}
+h1{font-size:30px;letter-spacing:-1px;line-height:1.2;margin-bottom:6px}
+h2{font-size:18px;letter-spacing:-.3px}
+h3{font-size:22px;letter-spacing:-.5px}
+.brand{font-size:21px;font-weight:700;letter-spacing:-.7px}
+.brand img{width:40px;height:40px}
+small,p,footer,.sub{color:var(--muted);font-size:14px}
+.controls{flex-wrap:wrap}
+a,button{color:var(--blue);font:inherit;text-decoration:none;cursor:pointer}
+button,.link{padding:7px 14px;border-radius:8px;background:var(--surface);border:1px solid var(--edge);font-size:14px}
+a:hover,button:hover{text-decoration:underline}
+:focus-visible{outline:3px solid var(--blue);outline-offset:4px}
+.intro{margin:28px 0 20px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-bottom:18px}
+section,.metrics{background:var(--surface);border:1px solid var(--edge);border-radius:16px;min-width:0}
+section{padding:22px 24px}
+.service{border-top:3px solid var(--accent)}
+.filter{--accent:var(--filter)}
+.resolver{--accent:var(--blue)}
+.eyebrow{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:1.6px;color:var(--accent)}
+.mark{height:46px;width:36px;object-fit:contain}
+.wordmark{display:block;width:146px;max-width:100%;height:46px;object-fit:contain;object-position:left}
+.stats{border-top:1px solid var(--edge);margin-top:18px;padding-top:14px;display:grid;grid-template-columns:1fr 1.65fr;gap:12px}
+strong{display:block;font-size:17px;font-weight:600;font-variant-numeric:tabular-nums}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+.state{display:inline-flex;align-items:center;gap:7px;font-size:14px;font-weight:600;white-space:nowrap}
+.state:before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor}
+.metrics{display:grid;grid-template-columns:repeat(3,1fr);padding:18px 0;margin-bottom:18px}
+.metrics div{padding:0 24px}
+.metrics div+div{border-left:1px solid var(--edge)}
+.metrics strong{font-size:26px;letter-spacing:-.6px}
+.item{padding:12px 0;border-top:1px solid var(--edge);font-size:14px;overflow-wrap:anywhere}
+.item:last-child{padding-bottom:0}
+.title{margin-bottom:15px}
+.list{max-height:310px;overflow:auto}
+.list .item{display:block}
+.list small{display:block;margin-top:3px;font-size:13px}
+.hint{margin:0 0 18px;color:var(--warn)}
+footer{flex-wrap:wrap;font-size:13px}
+details{margin:16px 0}summary{cursor:pointer;color:var(--warn)}details p{margin:12px 0}
+@media(max-width:760px){
+main{padding:18px 14px}.grid{grid-template-columns:1fr;gap:12px}
+header,.intro{align-items:flex-start;flex-direction:column}.intro{margin:20px 0 14px}
+section{padding:17px}.metrics div{padding:0 12px}.metrics strong{font-size:20px}
+.metrics small{font-size:12px}h1{font-size:26px}.item{gap:8px}.wordmark{width:125px}
+.controls{gap:8px}.pair{gap:8px}.state{font-size:13px}
 }
-body.engine-adguard{--accent:var(--adguard);--accent-soft:rgba(103,178,121,.22)}
-*{box-sizing:border-box;margin:0;padding:0}
-body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(--text);min-height:100vh;padding:2rem}
-.wrap{max-width:1000px;margin:0 auto}
-.logo-box{display:flex;flex-direction:column;align-items:center;margin-bottom:1.5rem}
-.logo-box img{width:160px;height:160px;border-radius:24px;box-shadow:0 0 44px rgba(34,211,238,.16)}
-.logo-box .tag{margin-top:.6rem;font-size:.85rem;color:var(--muted);letter-spacing:.05em}
-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:2rem;border-bottom:1px solid var(--line);padding-bottom:1rem}
-h1{font-size:1.6rem;font-weight:700;text-decoration:underline;text-decoration-color:var(--accent);text-underline-offset:.35rem}
-.badge{font-size:.8rem;padding:.3rem .7rem;border-radius:999px;background:var(--panel2);color:var(--muted)}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem;margin-bottom:2rem}
-.card{background:linear-gradient(145deg,var(--panel),#111827);border:1px solid var(--line);border-top-color:var(--accent);border-radius:12px;padding:1.2rem;box-shadow:0 10px 26px rgba(0,0,0,.14)}
-.card .label{font-size:.8rem;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
-.card .value{font-size:1.5rem;font-weight:700;margin-top:.4rem}
-.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:.5rem}
-.ok{background:var(--green)} .bad{background:var(--red)} .warn{background:var(--yellow)}
-section{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:1.5rem;margin-bottom:1.5rem}
-section h2{font-size:1.1rem;margin-bottom:1rem;color:var(--cyan)}
-.check{display:flex;align-items:center;justify-content:space-between;padding:.5rem 0;border-bottom:1px solid var(--line)}
-.check:last-child{border-bottom:none}
-.list-item{padding:.5rem 0;border-bottom:1px solid var(--line);font-size:.9rem}
-.list-item:last-child{border-bottom:none}
-.btn{display:inline-block;background:var(--accent);color:#071018;padding:.6rem 1.2rem;border-radius:8px;font-weight:700;border:1px solid transparent;cursor:pointer;text-decoration:none;box-shadow:0 0 0 3px var(--accent-soft)}
-.btn:hover{filter:brightness(1.08)}
-.btn:focus-visible{outline:2px solid var(--cyan);outline-offset:3px}
-.hint{font-size:.85rem;color:var(--muted);margin-top:.6rem;line-height:1.5}
-footer{text-align:center;color:var(--muted);font-size:.8rem;margin-top:2rem}
+@media(max-width:390px){.metrics{display:block;padding:6px 16px}.metrics div{display:flex;align-items:center;justify-content:space-between;padding:5px 0}.metrics div+div{border:0}.service .row{flex-wrap:wrap}}
 """
 
-def render_html(data, age=0):
-    pihole_dot = "ok" if data["pihole"] else "bad"
-    unbound_dot = "ok" if data["unbound"] else "bad"
-    checks = "".join(
-        '<div class="check"><span>{}</span><span><span class="dot {}"></span>{}</span></div>'.format(
-            html_lib.escape(str(k)), "warn" if v is None else "ok" if v else "bad",
-            "Sin verificar" if v is None else "Correcto" if v else "Error")
-        for k, v in data["verify"].items()
-    )
-    lists = "".join(
-        '<div class="list-item">- {}</div>'.format(html_lib.escape(str(c)))
-        for c in data["adlists"]
-    ) or '<div class="list-item">Sin listas</div>'
+REFRESH = 15
 
-    pihole_status = "Activo" if data["pihole"] else "Caido"
-    unbound_status = "Activo" if data["unbound"] else "Caido"
 
-    # Pocos clientes casi siempre significa que el router no reparte esta IP
-    try:
-        few = int(data["clients"]) <= 2
-    except (ValueError, TypeError):
-        few = False
-    clients_dot = "warn" if few or not str(data["clients"]).isdigit() else "ok"
-    hint = ('<div class="hint">Muy pocos clientes para una red domestica. '
-            'Revisa el DHCP de tu router: debe repartir la IP de esta maquina '
-            'como UNICO servidor DNS. Un secundario publico salta el filtrado.</div>') if few else ""
+def esc(value):
+    return html_lib.escape(str(value), quote=True)
 
-    engine_key = "adguard" if data.get("engine") == "adguard" else "pihole"
-    html = (
-        '<!DOCTYPE html>'
-        '<html lang="es"><head><meta charset="UTF-8">'
-        '<meta name="viewport" content="width=device-width,initial-scale=1">'
-        '<title>nexo-dns</title>'
-        '<link rel="icon" href="/logo.svg">'
-        '<style>{}</style>'
-        '<meta http-equiv="refresh" content="15"></head>'
-        '<body class="engine-{}"><div class="wrap">'
-        '<div class="logo-box">'
-        '  <img src="/logo.svg" alt="nexo-dns logo">'
-        '  <div class="tag">DNS privado, filtrado y recursivo</div>'
-        '</div>'
-        '<header><h1>nexo-dns</h1><span class="badge">Instantánea: {} · hace {} s</span></header>'
-        '<div class="grid">'
-        '  <div class="card"><div class="label">{}</div><div class="value"><span class="dot {}"></span>{}</div></div>'
-        '  <div class="card"><div class="label">Unbound</div><div class="value"><span class="dot {}"></span>{}</div></div>'
-        '  <div class="card"><div class="label">Dominios bloqueados</div><div class="value">{}</div></div>'
-        '  <div class="card"><div class="label">Clientes (24 h)</div><div class="value"><span class="dot {}"></span>{}</div></div>'
-        '</div>'
-        '{}'
-        '<section><h2>Verificacion</h2>{}</section>'
-        '<section><h2>Listas de bloqueo ({})</h2>{}</section>'
-        '<section><h2>Acciones</h2>'
-        '  <form method="post" action="/restart">'
-        '  <input type="hidden" name="csrf_token" value="{}">'
-        '  <button class="btn" type="submit">Reiniciar servicios</button></form>'
-        '</section>'
-        '<footer>nexo-dns by nexo (Dark)</footer>'
-        '</div></body></html>'
-    ).format(
-        CSS, engine_key, html_lib.escape(str(data["timestamp"])), age,
-        html_lib.escape(str(data.get("engine_label", "Pi-hole FTL"))),
-        pihole_dot, pihole_status,
-        unbound_dot, unbound_status,
-        html_lib.escape(str(data["gravity"])),
-        clients_dot, html_lib.escape(str(data["clients"])),
-        hint,
-        checks,
-        len(data["adlists"]), lists,
-        html_lib.escape(CSRF_TOKEN, quote=True),
-    )
-    if not ALLOW_RESTART:
-        html = re.sub(r'<section><h2>Acciones</h2>.*?</section>',
-                      '<section><h2>Acceso</h2><p>Panel de solo lectura. Administra los servicios desde el TUI.</p></section>',
-                      html, flags=re.S)
-    return html
+
+def metric(value):
+    text = str(value)
+    if re.fullmatch(r"[0-9]{1,18}", text):
+        return format(int(text), ",").replace(",", " ")
+    return text if re.fullmatch(r"[0-9]{1,18}\+", text) else "Sin datos"
+
+
+def render_html(data, age=0, refresh=None):
+    refresh = REFRESH if refresh is None else refresh
+    adguard = data.get("engine") == "adguard"
+    engine_key = "adguard" if adguard else "pihole"
+    checks = data["verify"]
+    passed = sum(v is True for v in checks.values())
+    complete = bool(checks) and passed == len(checks)
+    running = data["pihole"] and data["unbound"]
+    resolved = bool(data.get("dns_pihole") and data.get("dns_unbound"))
+    if not running:
+        summary, tone = "Servicio inactivo", "bad"
+    elif not resolved:
+        summary, tone = "Resolución sin confirmar", "warn"
+    elif any(v is False for v in checks.values()):
+        summary, tone = "Revisar configuración", "bad"
+    elif not complete:
+        summary, tone = "Verificación parcial", "warn"
+    else:
+        summary, tone = "DNS operativo", "ok"
+
+    def service(key, role, logo, port):
+        active = data[key]
+        answer = data.get("dns_" + key)
+        state = "Activo" if active else "Inactivo"
+        css = "ok" if active else "bad"
+        reply = esc(answer) if answer else '<span class="warn">Sin confirmar</span>'
+        return f"""<section class="service {role}">
+        <div class="row"><div>{logo}</div><span class="state {css}">{state}</span></div>
+        <div class="stats"><div><small>Puerto DNS</small><strong>{esc(port)}</strong></div>
+        <div><small>Respuesta IPv4</small><strong>{reply}</strong></div></div></section>"""
+
+    name = "AdGuard Home" if adguard else "Pi-hole"
+    icon = "" if adguard else '<img class="mark" src="/pihole.svg" alt="">'
+    left = f'<div class="eyebrow">01 · Filtro</div><div class="pair">{icon}<h3>{name}</h3></div>'
+    right = ('<div class="eyebrow">02 · Resolución recursiva</div>'
+             '<img class="wordmark" src="/unbound.svg" alt="Unbound">')
+    cards = (service("pihole", "filter", left, data.get("filter_port", "—")) +
+             service("unbound", "resolver", right, data.get("unbound_port", "—")))
+    rows = []
+    for label, value in checks.items():
+        css, result = (("warn", "Sin verificar") if value is None else
+                       ("ok", "Correcto") if value else ("bad", "Error"))
+        title = {"Root hints": "Servidores raíz", "Upstream = Unbound": "Filtro conectado a Unbound"}.get(label, label)
+        rows.append(f'<div class="item"><span>{esc(title)}</span><span class="state {css}">{result}</span></div>')
+    lists = []
+    for entry in data["adlists"] or []:
+        label, _, url = str(entry).partition("|")
+        # No publicar rutas, credenciales ni parámetros de suscripciones privadas.
+        try:
+            host = urllib.parse.urlsplit(url).hostname or ""
+        except ValueError:
+            host = ""
+        if "://" in label or not label:
+            label, host = host or "Lista sin nombre", ""
+        detail = f"<small>{esc(host)}</small>" if host else ""
+        lists.append(f'<div class="item">{esc(label)}{detail}</div>')
+    count = len(lists) if data["adlists"] is not None else "Sin datos"
+    hint = ""
+    if str(data["clients"]) in ("0", "1", "2"):
+        hint = '<p class="hint">Pocos clientes visibles. Si esperabas más, revisa el DNS que entrega el router por DHCP.</p>'
+    action = "Panel de solo lectura"
+    if ALLOW_RESTART:
+        action = f"""<details><summary>Administrar servicios</summary>
+        <p>Reiniciar Unbound y {name} interrumpe el DNS temporalmente.</p>
+        <form method="post" action="/restart">
+        <input type="hidden" name="csrf_token" value="{esc(CSRF_TOKEN)}">
+        <button type="submit">Reiniciar servicios</button></form></details>"""
+    refresh_tag = f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh else ""
+    controls = (f'<small>Cada {int(refresh)} s</small><a class="link" href="/?pausa=1">Pausar</a>'
+                if refresh else '<small>En pausa</small><a class="link" href="/">Reanudar</a>')
+    metric_name = "Reglas en archivos" if adguard else "Entradas de Gravity"
+    source = "Menú JSON" if data.get("from_menu") else "Lectura local"
+    return f"""<!doctype html><html lang="es"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Estado DNS · Nexo DNS</title><link rel="icon" href="/logo.svg">{refresh_tag}
+    <style>{CSS}</style></head><body class="engine-{engine_key}"><main>
+    <header><div class="pair brand"><img src="/logo.svg" alt="">Nexo DNS</div>
+    <div class="controls">{controls}<a class="link" href="{'/' if refresh else '/?pausa=1'}">Actualizar</a></div></header>
+    <div class="row intro"><div><h1>Estado de la red</h1>
+    <p>Instantánea · {esc(data['timestamp'])} · hace {int(age)} s</p></div>
+    <span class="state {tone}">{summary}</span></div>
+    <div class="grid">{cards}</div>
+    <div class="metrics"><div><small>{metric_name}</small><strong>{metric(data['gravity'])}</strong></div>
+    <div><small>Clientes en 24 h</small><strong>{metric(data['clients'])}</strong></div>
+    <div><small>Listas configuradas</small><strong>{count}</strong></div></div>{hint}
+    <div class="grid"><section><div class="row title"><h2>Verificaciones</h2>
+    <small>{passed} de {len(checks)} correctas</small></div>{''.join(rows) or '<p>Sin datos</p>'}</section>
+    <section><div class="row title"><h2>Listas de bloqueo</h2></div>
+    <div class="list">{''.join(lists) or '<p>Sin listas visibles</p>'}</div></section></div>
+    <footer><span>{source} · Caché de {BoundedHTTPServer.snapshot_ttl} s</span>{action}</footer>
+    </main></body></html>"""
+
 
 # --- Autenticacion basica ---
 AUTH_USER = None
@@ -667,8 +727,10 @@ ALLOW_RESTART = False
 CSRF_TOKEN = secrets.token_urlsafe(32)
 
 def check_auth(headers):
-    if AUTH_USER is None or AUTH_PASS is None:
+    if AUTH_USER is None and AUTH_PASS is None:
         return True
+    if AUTH_USER is None or AUTH_PASS is None:
+        return False
     auth = headers.get("Authorization", "")
     if not auth.startswith("Basic "):
         return False
@@ -873,9 +935,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._deny()
             return
 
-        if self.path == "/logo.svg":
+        if self.path in ("/logo.svg", "/pihole.svg", "/unbound.svg"):
             try:
-                path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "logo.svg")
+                path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", self.path[1:])
                 with open(path, "rb") as f:
                     data = f.read()
                 self.send_response(200)
@@ -892,11 +954,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", "/")
             self.end_headers()
             return
-        if self.path != "/":
+        if self.path not in ("/", "/?pausa=1"):
             self.send_error(404)
             return
         data, age = self.server.get_snapshot()
-        html = render_html(data, age)
+        html = render_html(data, age, 0 if self.path == "/?pausa=1" else REFRESH)
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
@@ -965,7 +1027,11 @@ def main():
         "--allow-unauthenticated", action="store_true",
         help="Permite escuchar fuera de localhost sin autenticacion (peligroso)",
     )
+    ap.add_argument("--refresh", type=int, choices=(15, 30, 60, 120), default=15,
+                    help="Intervalo de actualización del panel en segundos")
     args = ap.parse_args()
+    global REFRESH
+    REFRESH = args.refresh
 
     global AUTH_USER, AUTH_PASS, ALLOW_RESTART
     ALLOW_RESTART = args.allow_restart
