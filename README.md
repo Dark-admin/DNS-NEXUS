@@ -721,7 +721,20 @@ sudo nano /etc/nexo-dashboard.auth
 sudo python3 dashboard.py --port 8080 --auth-file /etc/nexo-dashboard.auth
 ```
 
-Muestra estado de servicios, dominios bloqueados y listas activas. Es de
+Muestra el filtro y Unbound por separado, sus puertos, la respuesta IPv4
+de la prueba DNS y el origen de la información. Un proceso activo no confirma
+que resuelva. Las listas configuradas pueden incluir entradas desactivadas.
+Gravity cuenta entradas y AdGuard cuenta líneas de reglas en los archivos.
+
+Usa `--refresh 30` para espaciar las actualizaciones (15, 30, 60 o 120 s).
+Pausar solo afecta a esa pestaña. Actualizar reutiliza la instantánea durante
+10 s. Instala el directorio `assets/` junto a `dashboard.py` para servir los
+logotipos localmente. [Pi-hole](https://github.com/pi-hole/graphics/tree/6a48f16c62c3d22e52324ddb5cf8759d854a1523/Vortex)
+incluye su [licencia MIT](assets/Pi-hole-LICENSE.txt). El logotipo de
+[Unbound](https://nlnetlabs.nl/static/logos/Unbound/unbound-logo-dark.svg)
+procede de NLnet Labs. Ambas marcas identifican sus respectivos servicios.
+
+El panel es de
 solo lectura por defecto; `--allow-restart` habilita explícitamente el botón y
 la acción de reinicio. Cada reinicio toma primero el bloqueo `/run/lock/nexo-dns.lock`,
 compartido con el TUI y otras instancias del panel. Si está ocupado o el

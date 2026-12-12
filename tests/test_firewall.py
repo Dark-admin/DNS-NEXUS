@@ -51,6 +51,20 @@ echo "$FW_V4|$FW_V6"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "192.168.1.0/24|fe80::/10")
 
+    def test_connected_lan_ignores_dhcp_host_routes(self):
+        result = self.shell(r'''
+FW_TRUST_CONF=/nonexistent/nexo-test
+ip() {
+  echo "10.77.88.0/24 dev eth0 proto kernel src 10.77.88.42 metric 100"
+  echo "10.77.88.2 dev eth0 proto dhcp src 10.77.88.42 metric 100"
+  echo "10.42.0.9 dev eth0 proto dhcp src 10.77.88.42 metric 100"
+}
+fw_trusted_networks || exit 1
+printf '%s\n' "$FW_V4"
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.strip(), "10.77.88.0/24")
+
     def test_trusted_networks_fails_when_routes_cannot_be_read(self):
         """Un ip que falla no puede convertirse en «no hay redes privadas»."""
         result = self.shell('''

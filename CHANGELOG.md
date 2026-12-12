@@ -2,6 +2,13 @@
 
 ## Sin publicar — migración a DNS-NEXUS
 
+- El panel web distingue el estado del servicio de la respuesta DNS, muestra
+  los puertos y permite pausar o ajustar la actualización con `--refresh`.
+  Sirve los logotipos desde `assets/` y distingue métricas ausentes de ceros.
+- El menú mejora el contraste e identifica servicios inactivos sin depender
+  del color. El instalador explicita las rutas de los accesos del menú.
+- La detección de subredes conectadas descarta rutas individuales de DHCP
+  sin prefijo para que no impidan aplicar el cortafuegos.
 - Conserva el historial de `Dark-admin/pihole-unbound-manager` y la versión
   interna 4.7; mantiene comandos y rutas de configuración compatibles.
 - Actualiza el repositorio de instalación, la insignia CI y la ayuda de

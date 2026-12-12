@@ -63,7 +63,7 @@ AGH_SETUP_SVC=nexo-adguard-setup.service
 
 # ══════════════════════════════════════════════════════════ presentación ═══════
 # Paleta inspirada en ambas marcas y equilibrada para fondo oscuro:
-#   Pi-hole   coral + granate + verde de las hojas
+#   Pi-hole   coral + cereza  + verde de las hojas
 #   AdGuard   verde bosque + verde de marca + menta
 #   Unbound   cian + índigo
 # Se usa la mayor profundidad de color que soporte el terminal y se degrada
@@ -104,11 +104,11 @@ if (( COLOR_DEPTH )); then
   # Tomada de los dos logotipos. El panel NO usa el color por defecto del
   # terminal: si lo hiciera, heredaria el verde, el ambar o lo que tenga el
   # tema de cada uno y no habria tematica que valga. Aqui todo va explicito.
-  PH=$(fg  244  63  94 204 '1;31')   # Pi-hole  rojo coral #F43F5E
-  PHD=$(fg 190  24  93 161 '0;31')   # Pi-hole  granate   #BE185D
+  PH=$(fg  255 110 128 210 '1;31')   # Pi-hole  rojo coral #FF6E80
+  PHD=$(fg 231  63  94 204 '0;31')   # Pi-hole  cereza    #E73F5E
   PHG=$(fg  74 222 128  84 '1;32')   # Pi-hole  hoja      #4ADE80
   UB=$(fg   34 211 238  45 '1;36')   # Unbound  cian      #22D3EE
-  UBN=$(fg  99 102 241  63 '1;34')   # Unbound  índigo    #6366F1
+  UBN=$(fg  129 140 248 105 '1;34')   # Unbound  índigo    #818CF8
   UBC=$(fg 103 232 249  87 '0;36')   # Unbound  cian claro
   # AdGuard Home entra con su verde de marca. NO se usa para la cabecera de su
   # sección: ESTADO ya lleva verde y dos verdes en la misma columna no se
@@ -120,13 +120,13 @@ if (( COLOR_DEPTH )); then
   # ── Interfaz ─────────────────────────────────────────────────────────
   TXT=$(fg 241 245 249 255 '0;37')   # texto principal, blanco frío
   MUT=$(fg 148 163 184 246 '0;37')   # texto secundario y valores
-  LIN=$(fg  71  85 105 240 '1;30')   # bordes pizarra
+  LIN=$(fg  90 112 137 243 '1;30')   # bordes pizarra
   NUM=$(fg 255 255 255 231 '1;37')   # números: máxima legibilidad
   VAL=$(fg 165 243 252 159 '0;36')   # valores configurados
   # ── Estado ───────────────────────────────────────────────────────────
-  GRN=$(fg  34 197  94  77 '0;32')   # bien
+  GRN=$(fg  76 222 166  79 '0;32')   # bien
   YEL=$(fg 250 204  21 220 '1;33')   # ojo
-  RED=$(fg 239  68  68 203 '0;31')   # mal
+  RED=$(fg 255 128 143 210 '0;31')   # mal
   BLU="$UB"
   DIM=$'\033[2m'; BLD=$'\033[1m'; NC=$'\033[0m'
 else
@@ -306,7 +306,7 @@ logo_color() {   # $1 PIH|AGH|UNB · $2 fila · $3 carácter · $4 nº de filas
   local r=$(( $2 * 22 / $4 ))
   if [[ "$1" == PIH ]]; then
     if   (( r <= 6  )); then LOGO_COL="$PHG"     # hojas
-    elif (( r <= 13 )); then LOGO_COL="$PH"      # baya, mitad de arriba
+    elif (( r <= 13 )) || [[ "$3" == "*" ]]; then LOGO_COL="$PH"      # baya, mitad de arriba
     else                     LOGO_COL="$PHD"     # baya, mitad de abajo
     fi
   elif [[ "$1" == AGH ]]; then
@@ -564,7 +564,7 @@ service_badge() {  # $1 estado on|off|na · $2 color · $3 nombre · $4 valor
   local mark state_col
   case "$1" in
     on)  mark="$DOT";     state_col="$GRN" ;;
-    off) mark="$DOT";     state_col="$RED" ;;
+    off) mark="×";     state_col="$RED" ;;
     *)   mark="$DOT_OFF"; state_col="$MUT" ;;
   esac
   printf '%s%s%s %s%s%s%s' "$state_col" "$mark" "$NC" \
@@ -2223,7 +2223,7 @@ do_install() {
   if (( result != 0 )); then pause; return "$result"; fi
   load_conf
   apply_sysctl_dns
-  install_menu_shortcuts || warn "Puedes abrir el panel con sudo bash $0"
+  install_menu_shortcuts /usr/local/bin "${BASH_SOURCE[0]}" || warn "Puedes abrir el panel con sudo bash $0"
 
   if (( IS_VPS )); then
     step "Cerrar el DNS a internet"
@@ -4131,6 +4131,9 @@ fw_trusted_networks() {
     routes=$(awk '$2=="dev" && $3!="tailscale0" {print $1}' <<<"$routes") || {
       err "No se pudieron procesar las rutas IPv4 conectadas"; return 1; }
     while read -r net; do
+      # ip route puede incluir destinos individuales de DHCP sin prefijo.
+      # No son subredes conectadas y no deben añadir confianza implícita.
+      if [[ "$net" != */* ]] && valid_ip "$net"; then continue; fi
       addr=${net%/*}
       is_private_ip "$addr" || continue
       [[ "$addr" == 100.* || "$addr" == 127.* ]] && continue
@@ -4800,7 +4803,7 @@ case "$COMMAND" in
   install|install-menu|optimize|perf|firewall|engine|panel) acquire_lock ;;
 esac
 if [[ "$COMMAND" == install-menu ]]; then
-  install_menu_shortcuts
+  install_menu_shortcuts /usr/local/bin "${BASH_SOURCE[0]}"
   exit $?
 fi
 detect_os
