@@ -1,6 +1,18 @@
 # Cambios
 
-## Sin publicar — migración a DNS-NEXUS
+## 4.8.0 — sin publicar
+
+### Identidad y compatibilidad
+
+- El menú declara 4.8.0 en el propio script y funciona sin Git ni archivos
+  de versión externos. Las portadas y ambos accesos se validan contra esa
+  declaración. La CI contrasta las etiquetas de versión con el script.
+- Se mantiene el esquema JSON 1. La CI prueba el panel y el menú en ambos
+  sentidos con la revisión 4.7 de desarrollo `d3bae3e` que ya incluía JSON.
+- Se documenta cómo identificar una copia por commit y SHA256. El empaquetado
+  y la firma de una entrega quedan pendientes.
+
+### Cambios acumulados desde la etiqueta v4.7
 
 - El panel web distingue el estado del servicio de la respuesta DNS, muestra
   los puertos y permite pausar o ajustar la actualización con `--refresh`.
@@ -9,8 +21,8 @@
   del color. El instalador explicita las rutas de los accesos del menú.
 - La detección de subredes conectadas descarta rutas individuales de DHCP
   sin prefijo para que no impidan aplicar el cortafuegos.
-- Conserva el historial de `Dark-admin/pihole-unbound-manager` y la versión
-  interna 4.7; mantiene comandos y rutas de configuración compatibles.
+- La migración conservó el historial de `Dark-admin/pihole-unbound-manager`,
+  los comandos y las rutas de configuración. Inicialmente mantuvo la versión 4.7.
 - Actualiza el repositorio de instalación, la insignia CI y la ayuda de
   descarga para usar `Dark-admin/DNS-NEXUS`.
 - Amplía la validación de CI a la sintaxis del ensayo Bash del firewall y

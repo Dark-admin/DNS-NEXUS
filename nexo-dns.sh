@@ -4,7 +4,7 @@
 #  nexo-dns.sh — Instalador y panel de DNS privado
 #  Pi-hole o AdGuard Home + Unbound + Tailscale
 #
-#  Autor: nexo (Dᵃʳᵏ- ᵃᵈᵐᶤᶰ)   ·   v4.7
+#  Autor: nexo (Dᵃʳᵏ- ᵃᵈᵐᶤᶰ)
 #  Compatible: Raspberry Pi OS · Debian 11+ · Ubuntu 20.04+ · VPS
 #
 #  Uso:
@@ -44,7 +44,7 @@ fi
 
 # OJO: no llamarla VERSION. /etc/os-release define VERSION y al leerlo
 # machacaría la nuestra ("nexo-dns v13 (trixie)").
-NEXO_VERSION="4.7"
+NEXO_VERSION="4.8.0"
 CONF=/etc/nexo-dns.conf
 UNBOUND_CONF=/etc/unbound/unbound.conf.d/pi-hole.conf
 PIHOLE_TOML=/etc/pihole/pihole.toml

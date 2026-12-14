@@ -95,7 +95,8 @@ git clone https://github.com/Dark-admin/DNS-NEXUS.git
 cd DNS-NEXUS
 ```
 
-Esta migración conserva la versión interna 4.7; no publica una release nueva.
+Esta revisión prepara **4.8.0**. El número de versión por sí solo no acredita
+una publicación oficial. Antes de instalar, [verifica la copia](#verificar-la-copia).
 Ejecuta la instalación en el servidor Linux de destino:
 
 ```bash
@@ -148,11 +149,10 @@ sudo bash nexo-dns.sh
 
 ### Actualizar desde un commit revisado
 
-La etiqueta histórica `v4.7` es anterior a correcciones y al soporte JSON de
-`main`. Ambos árboles muestran `nexo-dns 4.7`: ese número no permite decidir
-cuál es más reciente. No uses un archivo generado desde esa etiqueta para
-actualizar una copia posterior. Las etiquetas no garantizan que exista una
-release con ZIP y manifiesto publicados.
+La etiqueta histórica `v4.7` es anterior al soporte JSON y a correcciones
+que también se distribuyeron en revisiones de desarrollo identificadas como
+`nexo-dns 4.7`. Conserva el SHA completo para distinguirlas. Evita usar esa
+etiqueta para actualizar una copia posterior.
 
 Prepara una copia nueva, sin reemplazar la que estás usando. Ejecuta este
 bloque en Linux desde una carpeta donde todavía no exista `DNS-NEXUS-revision`:
@@ -185,13 +185,33 @@ Desde `DNS-NEXUS-revision`, guarda una copia de tu script instalado y ejecuta
 `sudo bash nexo-dns.sh install-menu` para actualizar el acceso `sudo menú`.
 Después, `sudo /usr/local/bin/menu audit` comprueba el estado. Conserva también
 la carpeta anterior si ejecutabas el script directamente. El panel Python se
-actualiza aparte, usando `dashboard.py` de este mismo commit con tus opciones
-habituales; `install-menu` no lo instala ni reinicia.
+actualiza aparte, usando `dashboard.py` y la carpeta `assets/` del mismo commit
+con tus opciones habituales. `install-menu` no lo instala ni reinicia.
 
-Si distribuyes un ZIP, créalo desde ese commit revisado y conserva su SHA
-completo junto al archivo. Un manifiesto calculado sobre tu propia extracción
-solo detecta modificaciones posteriores; no autentica por sí mismo el origen
-de la descarga.
+### Verificar la copia
+
+En el árbol revisado, antes de usar sudo, comprueba los archivos de trabajo
+contra el commit identificado y registra las sumas de ambos programas:
+
+```bash
+git rev-parse HEAD
+git diff --exit-code HEAD -- nexo-dns.sh dashboard.py assets/ &&
+  sha256sum nexo-dns.sh dashboard.py &&
+  bash nexo-dns.sh --version
+```
+
+Para este candidato se espera `nexo-dns 4.8.0`. La versión se declara en
+`NEXO_VERSION` dentro del script. Tras instalarlo, `menu --version` y
+`menú --version` deben coincidir incluso fuera del repositorio. El contrato
+de `status --json` sigue en `schema_version: 1`.
+
+Si distribuyes un ZIP, créalo desde el commit revisado. Para atribuir una
+copia suelta a una revisión, contrasta los dos SHA256 con un registro fiable
+del commit o un manifiesto autenticado que los vincule a su SHA completo.
+Sin esa evidencia, registra **revisión desconocida**. Las sumas calculadas
+localmente no autentican el origen. Este cambio aún no publica un ZIP firmado.
+
+### Comprobar el firewall
 
 `sudo bash nexo-dns.sh firewall` muestra los puertos y redes que se protegerán
 y solicita confirmación antes de actualizar el firewall.
@@ -199,7 +219,7 @@ Revisa las redes de confianza antes de aplicar: un cliente de otra subred
 necesita una entrada explícita en `/etc/nexo-dns-trusted.conf`. Tras aplicar,
 prueba desde un cliente permitido y uno no permitido; comprueba también la
 carga después de reiniciar. No hace falta repetir `install` para actualizar
-el panel o el firewall. Consulta [los cambios de 4.7](CHANGELOG.md).
+el panel o el firewall. Consulta [los cambios de 4.8.0](CHANGELOG.md).
 
 ## El panel
 
@@ -217,7 +237,7 @@ el panel o el firewall. Consulta [los cambios de 4.7](CHANGELOG.md).
   │          ********+          +%%%+            │
   │            +***+                             │
   │        Pi-hole • Unbound • Tailscale         │
-  │                nexo-dns v4.7                 │
+  │               nexo-dns v4.8.0                │
   │        Privado • filtrado • recursivo        │
   ├──────────────────────────────────────────────┤
   │ ● Pi-hole :53    ● Unbound :5335             │
