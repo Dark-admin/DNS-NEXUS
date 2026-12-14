@@ -2,6 +2,13 @@
 
 ## 4.8.0 — sin publicar
 
+### Preparación de la entrega
+
+- Añade un ensayo sin red, un manifiesto con SHA256 por archivo y un
+  verificador con identidad de GitHub Actions, etiqueta y SHA explícitos.
+- Separa la validación, la firma OIDC y el borrador manual. No se habilita
+  la promoción automática a una publicación pública.
+
 ### Empaquetado y pruebas
 
 - Genera y verifica un ZIP desde el SHA completo de un commit. La CI ejecuta
