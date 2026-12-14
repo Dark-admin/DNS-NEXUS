@@ -107,8 +107,10 @@ WEB_TEST='80o,443os,[::]:80o,[::]:443os'
 [[ $(sha256sum "$FW_NFT") == "$old_saved" ]]
 [[ $(nft -s list table inet nexo_dns) == "$old_live" ]]
 systemd-analyze verify "$FW_UNIT"
-nft list table inet nexo_dns | grep -q '443'
-nft list table inet nexo_dns | grep -q 'tailscale0'
+# Con pipefail, grep -q puede cerrar antes de que nft termine (SIGPIPE, 141).
+loaded_rules=$(nft list table inet nexo_dns)
+grep -q '443' <<<"$loaded_rules"
+grep -q 'tailscale0' <<<"$loaded_rules"
 nft list table inet unrelated >/dev/null
 ip link set lo up
 ip link add probe-s type veth peer name probe-c
@@ -179,7 +181,8 @@ ENGINE=pihole
 install_firewall_quiet
 [[ $(nft list table inet nexo_dns | grep -c 'tcp dport') == 1 ]]
 fw_prepare_port_change 9443 tcp
-nft list table inet nexo_dns | grep -q '9443'
+loaded_rules=$(nft list table inet nexo_dns)
+grep -q '9443' <<<"$loaded_rules"
 [[ -z "$FW_PENDING_TCP" && -z "$FW_PENDING_UDP" ]]
 old_saved=$(sha256sum "$FW_NFT")
 old_live=$(nft -s list table inet nexo_dns)
