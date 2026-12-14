@@ -14,23 +14,33 @@ SHA = "a" * 40
 
 class GateTests(unittest.TestCase):
     def setUp(self):
-        self.env = dict(APPROVED_SHA=SHA, GITHUB_SHA=SHA, CI_RUN="42", ROLLBACK_SHA=SHA,
+        self.env = dict(APPROVED_SHA=SHA, GITHUB_SHA=SHA, CI_RUN="42",
                         GITHUB_REPOSITORY=r.REPO, GITHUB_REF="refs/tags/v4.8.0",
                         GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF_PROTECTED="true")
         self.ref = {"object": {"type": "commit", "sha": SHA}}
         self.ci = dict(head_sha=SHA, event="push", head_branch="main",
                        path=".github/workflows/ci.yml", status="completed", conclusion="success")
+        proof = patch.object(draft.rollback, "verify", return_value="c" * 64)
+        self.proof = proof.start()
+        self.addCleanup(proof.stop)
+
+    def test_invalid_proof_blocks_before_github(self):
+        self.proof.side_effect = ValueError("evidencia inválida")
+        with patch.object(draft, "gh") as gh, self.assertRaises(ValueError):
+            draft.gate(self.env)
+        self.proof.assert_called_once_with(self.env, SHA, Path("delivery"))
+        gh.assert_not_called()
 
     def test_allowed_lightweight_and_annotated_tags(self):
         for extra in ([], [{"object": {"type": "tag", "sha": "b" * 40}}]):
             with patch.object(draft, "api", side_effect=extra + [self.ref, self.ci, [[]]]):
-                self.assertEqual(draft.gate(self.env), SHA)
+                self.assertEqual(draft.gate(self.env), (SHA, "c" * 64))
 
     def test_rejects_pr_wrong_tag_unprotected_tag_and_wrong_commit(self):
         for key, value in (("GITHUB_EVENT_NAME", "pull_request"), ("CI_RUN", "1/2"),
                            ("GITHUB_REF", "refs/tags/v4.7"), ("GITHUB_REF_PROTECTED", "false"),
                            ("GITHUB_REPOSITORY", "other/DNS-NEXUS"), ("GITHUB_SHA", "b" * 40),
-                           ("ROLLBACK_SHA", "b" * 40), ("APPROVED_SHA", "main")):
+                           ("APPROVED_SHA", "main")):
             with self.subTest(key=key), patch.object(draft, "api") as api:
                 with self.assertRaises(ValueError):
                     draft.gate(dict(self.env, **{key: value}))
@@ -178,9 +188,9 @@ class ReleaseTests(unittest.TestCase):
                     patch.object(r, "verify") as verify:
                 if corrupt:
                     with self.assertRaisesRegex(ValueError, "Descarga diferente"):
-                        draft.roundtrip(self.folder, SHA, "42")
+                        draft.roundtrip(self.folder, SHA, "42", "c" * 64)
                 else:
-                    draft.roundtrip(self.folder, SHA, "42")
+                    draft.roundtrip(self.folder, SHA, "42", "c" * 64)
                 self.assertEqual(verify.call_count, 1 if corrupt else 2)
                 self.assertIn("--draft", gh.call_args_list[0][0])
                 self.assertIn("--verify-tag", gh.call_args_list[0][0])

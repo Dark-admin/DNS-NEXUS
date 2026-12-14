@@ -4,6 +4,8 @@
 
 ### Preparación de la entrega
 
+- El flujo comprueba un informe de reversión firmado por el laboratorio,
+  con el SHA y ZIP exactos, cinco fases y dos reinicios distintos.
 - Antes de invocar a Cosign se cotejan el ZIP, las sumas y el manifiesto
   con Git y con la huella retenida por el trabajo de validación.
 - Añade un ensayo sin red, un manifiesto con SHA256 por archivo y un

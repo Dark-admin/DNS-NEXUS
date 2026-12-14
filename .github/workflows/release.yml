@@ -10,8 +10,12 @@ on:
         description: ID numérico de la CI de main
         required: true
         type: string
-      rollback_sha:
-        description: SHA completo cuya reversión se comprobó en laboratorio
+      rollback_report:
+        description: Informe canónico del laboratorio en base64
+        required: true
+        type: string
+      rollback_signature:
+        description: Firma Ed25519 del informe en base64
         required: true
         type: string
       confirmation:
@@ -27,7 +31,9 @@ concurrency:
 env:
   APPROVED_SHA: ${{ inputs.approved_sha }}
   CI_RUN: ${{ inputs.ci_run }}
-  ROLLBACK_SHA: ${{ inputs.rollback_sha }}
+  ROLLBACK_REPORT: ${{ inputs.rollback_report }}
+  ROLLBACK_SIGNATURE: ${{ inputs.rollback_signature }}
+  ROLLBACK_PUBLIC_KEY: ${{ vars.ROLLBACK_PUBLIC_KEY }}
   CONFIRM_DRAFT: ${{ inputs.confirmation }}
 
 jobs:
@@ -47,16 +53,16 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Validar etiqueta, CI, revisión y disponibilidad
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 -m tools.draft check
       - name: Preparar la entrega y conservar la huella fuera del artefacto
         id: prepare
         run: |
           python3 -m tools.release prepare "$GITHUB_SHA" delivery
           hash=$(sha256sum delivery/manifest.json)
           echo "manifest_sha256=${hash%% *}" >> "$GITHUB_OUTPUT"
+      - name: Exigir evidencia firmada de reversión, etiqueta y CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m tools.draft check
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           if-no-files-found: error

@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-from tools import release as r
+from tools import release as r, rollback
 
 
 def gh(*args):
@@ -26,11 +26,12 @@ def gate(env):
     expected = {
         "GITHUB_REPOSITORY": r.REPO, "GITHUB_REF": "refs/tags/" + r.TAG,
         "GITHUB_SHA": sha, "GITHUB_EVENT_NAME": "workflow_dispatch",
-        "GITHUB_REF_PROTECTED": "true", "ROLLBACK_SHA": sha,
+        "GITHUB_REF_PROTECTED": "true",
     }
     for name, value in expected.items():
         if env.get(name) != value:
             raise ValueError("Control fallido: " + name)
+    evidence = rollback.verify(env, sha, Path("delivery"))
     ref = api("git/ref/tags/" + r.TAG)["object"]
     if ref["type"] == "tag":
         ref = api("git/tags/" + ref["sha"])["object"]
@@ -44,12 +45,12 @@ def gate(env):
     pages = api("releases?per_page=100", "--paginate", "--slurp")
     if any(item["tag_name"] == r.TAG for page in pages for item in page):
         raise ValueError("Ya existe una entrega o borrador de esta versión")
-    return sha
+    return sha, evidence
 
 
-def roundtrip(folder, sha, run):
+def roundtrip(folder, sha, run, evidence):
     r.verify(folder, sha)
-    notes = (f"Commit y reversión confirmada por el operador: {sha}\n"
+    notes = (f"Commit: {sha}\nReversión verificada, SHA256 del informe: {evidence}\n"
              f"CI: https://github.com/{r.REPO}/actions/runs/{run}\n"
              f"Firma: {r.IDENTITY}\nSHA256: {(folder / r.SUMS).read_text().strip()}")
     gh("release", "create", r.TAG, "--repo", r.REPO, "--draft", "--verify-tag",
@@ -73,8 +74,8 @@ def roundtrip(folder, sha, run):
 
 
 if __name__ == "__main__":
-    commit = gate(os.environ)
+    commit, proof = gate(os.environ)
     if sys.argv[1:] == ["draft"] and os.environ.get("CONFIRM_DRAFT") == r.TAG:
-        roundtrip(Path("delivery"), commit, os.environ["CI_RUN"])
+        roundtrip(Path("delivery"), commit, os.environ["CI_RUN"], proof)
     elif sys.argv[1:] != ["check"]:
         raise SystemExit("Se requiere confirmación explícita del borrador")

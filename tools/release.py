@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -113,8 +114,11 @@ if __name__ == "__main__":
     parser.add_argument("--approved-manifest-sha256")
     args = parser.parse_args()
     if args.command == "sign":
+        from tools import rollback
+
         if not args.approved_manifest_sha256:
             parser.error("Falta el SHA256 del manifiesto validado")
+        rollback.verify(os.environ, args.commit, args.directory)
         sign(args.directory, args.commit, args.approved_manifest_sha256)
         verify(args.directory, args.commit)
     else:

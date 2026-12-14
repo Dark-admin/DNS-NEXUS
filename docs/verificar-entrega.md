@@ -59,6 +59,48 @@ Se comprueba una copia idéntica y el rechazo de otra clave, un ZIP ausente
 o alterado, un manifiesto modificado y sumas cambiadas. Las pruebas de GitHub
 usan respuestas simuladas. Nada de esto certifica un token OIDC real.
 
+## Evidencia de reversión en VMware
+
+Este perfil comprueba la actualización del menú y panel desde 4.7 con Pi-hole
+y Unbound, las rutas del laboratorio y el servicio local dns-nexus-panel. Usa
+un clon con instantánea, un árbol Git limpio del SHA aprobado y una carpeta
+de entrega generada con `python3 -m tools.release prepare "$SHA" delivery`.
+Conserva un respaldo no vacío en `prior.tar` que incluya menú, enlace, panel,
+recursos y unidad. Mantén el informe y el respaldo fuera del ZIP.
+
+Después de cada operación, desde la raíz del clon, ejecuta
+`python3 -m tools.measure_rollback FASE delivery prior.tar rollback.json`.
+El recolector solo comprueba la instalación y registra resultados. Requiere
+sudo no interactivo para consultar el menú. Usa las fases en este orden.
+
+1. `before` con el respaldo listo y la versión 4.7 activa.
+2. `updated` después de instalar el menú y los recursos del ZIP verificado.
+3. `rebooted` tras reiniciar el invitado con 4.8.0.
+4. `restored` después de comprobar y restaurar prior.tar.
+5. `restored-boot` tras reiniciar de nuevo con 4.7.
+
+El registro vincula SHA, ZIP y respaldo. Guarda huellas de arranque y estado,
+sin direcciones de clientes. Valida las consultas TCP/UDP, DNSSEC, JSON,
+servicios y panel. Un cambio de SHA o ZIP exige repetir el ciclo completo.
+
+El laboratorio de confianza debe custodiar una clave Ed25519 fuera del
+repositorio y del candidato. Firma únicamente el registro terminado y
+revisado. Ejemplo con OpenSSL 3 y rutas de confianza ya configuradas:
+
+```bash
+openssl pkeyutl -sign -rawin -inkey "$LAB_KEY" -in rollback.json -out rollback.sig
+python3 -m tools.rollback "$SHA" delivery rollback.json rollback.sig "$TRUSTED_DER"
+```
+
+La variable de repositorio `ROLLBACK_PUBLIC_KEY` debe contener la clave
+pública DER en base64, fijada de forma independiente por el responsable.
+El flujo recibe `rollback_report` y `rollback_signature` en base64 de una
+sola línea. No acepta una clave aportada como parámetro del despacho.
+Repite la validación antes de firmar y antes del borrador. La firma autentica
+la declaración del laboratorio. Quien controla la clave podría inventar una
+medición, por lo que se debe aislar la clave de los programas ensayados.
+Las claves efímeras del ensayo no son credenciales de producción.
+
 ## Controles previos a un borrador futuro
 
 El trabajo de validación conserva el SHA256 del manifiesto como salida de
@@ -79,8 +121,8 @@ que el trabajo de validación y la revisión autorizada sean de confianza.
    los entornos `release-sign` y `release-draft`. La comprobación de
    `github.ref_protected` no demuestra por sí sola qué reglas se aplican.
 3. Solo con autorización independiente, usa el flujo manual desde la etiqueta
-   protegida. Introduce el SHA aprobado, ID de CI, el SHA de la reversión y la
-   confirmación de versión. La reversión es una declaración del operador.
+   protegida. Introduce el SHA aprobado, ID de CI, informe firmado, firma
+   separada y confirmación de versión.
    La firma OIDC puede quedar registrada públicamente aun con el borrador privado.
 4. El último trabajo crea exclusivamente un borrador, descarga las cuatro
    piezas, compara los bytes y repite la verificación. Si falla, deja el
