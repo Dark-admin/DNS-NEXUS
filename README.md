@@ -71,7 +71,7 @@ En Linux, desde la carpeta del repositorio y sin `sudo`:
 ```bash
 bash -n nexo-dns.sh
 bash -n tests/test_firewall_namespace.sh
-python3 -m compileall -q dashboard.py tests
+python3 -m compileall -q dashboard.py tests tools
 python3 -m unittest discover -s tests -v
 shellcheck -S warning nexo-dns.sh tests/test_firewall_namespace.sh
 ```
@@ -81,7 +81,9 @@ el firewall real en un namespace aislado y la instalación del menú en un
 runner desechable. Estas pruebas no sustituyen una validación de despliegue
 en el servidor de destino.
 
-`make check` reúne las mismas comprobaciones que la CI. En Windows, la suite
+`make check` reúne las comprobaciones locales anteriores con un intérprete.
+La CI prueba el ZIP extraído con Python 3.8 y 3.12 y añade los ensayos con
+sudo descritos arriba. En Windows, la suite
 omite las pruebas que dependen de permisos POSIX y enlaces simbólicos
 (`tests/platform_support.py`); ejecútala en WSL o en un contenedor Linux antes
 de dar un cambio por bueno.
@@ -167,7 +169,7 @@ bloque en Linux desde una carpeta donde todavía no exista `DNS-NEXUS-revision`:
   printf 'Commit preparado: %s\n' "$revision"
   bash -n nexo-dns.sh
   bash -n tests/test_firewall_namespace.sh
-  python3 -m compileall -q dashboard.py tests
+  python3 -m compileall -q dashboard.py tests tools
   python3 -m unittest discover -s tests -v
   shellcheck -S warning nexo-dns.sh tests/test_firewall_namespace.sh
 )
@@ -210,6 +212,30 @@ copia suelta a una revisión, contrasta los dos SHA256 con un registro fiable
 del commit o un manifiesto autenticado que los vincule a su SHA completo.
 Sin esa evidencia, registra **revisión desconocida**. Las sumas calculadas
 localmente no autentican el origen. Este cambio aún no publica un ZIP firmado.
+
+### Construir y verificar el ZIP
+
+Desde un clon de confianza, sustituye el valor de `sha` por los 40 caracteres
+del commit revisado. Usa una carpeta de extracción que todavía no exista.
+
+```bash
+(
+  set -eu
+  sha=SHA_COMPLETO_REVISADO
+  python3 tools/package.py "$sha" --extract prueba-480
+  python3 tools/package.py "$sha" --verify dist/DNS-NEXUS-4.8.0.zip
+  cd prueba-480/DNS-NEXUS-4.8.0
+  make check
+)
+```
+
+El primer comando de Python usa `git archive` y reemplaza el ZIP de esa
+versión en `dist/`. El segundo contrasta un ZIP existente con el mismo
+commit. Ambos imprimen su SHA256 tras comprobar la revisión, las rutas,
+los bytes de cada archivo y los finales LF. Solo se incluyen archivos
+registrados en ese commit. El ZIP contiene fuentes, pruebas, documentación,
+recursos y licencias. Ejecuta el script con Bash, ya que la extracción
+no requiere conservar permisos ejecutables. La firma sigue pendiente.
 
 ### Comprobar el firewall
 
