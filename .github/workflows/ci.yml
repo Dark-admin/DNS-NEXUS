@@ -121,6 +121,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Habilitar la prueba de restauración TOML en Python 3.8
+        if: matrix.python-version == '3.8'
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r /dev/stdin <<'REQ'
+          tomli==2.2.1 --hash=sha256:cb55c73c5f4408779d0cf3eef9f762b9c9f147a77de7b258bef0a5628adc85cc
+          REQ
+          python -c "import tomli"
       - name: Compilar
         run: python -m compileall -q dashboard.py tests
       - name: Ejecutar pruebas
