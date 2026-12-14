@@ -32,6 +32,8 @@ env:
 
 jobs:
   validate:
+    outputs:
+      manifest_sha256: ${{ steps.prepare.outputs.manifest_sha256 }}
     if: >-
       github.repository == 'Dark-admin/DNS-NEXUS' &&
       github.ref == 'refs/tags/v4.8.0' && github.ref_protected &&
@@ -49,7 +51,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -m tools.draft check
-      - run: python3 -m tools.release prepare "$GITHUB_SHA" delivery
+      - name: Preparar la entrega y conservar la huella fuera del artefacto
+        id: prepare
+        run: |
+          python3 -m tools.release prepare "$GITHUB_SHA" delivery
+          hash=$(sha256sum delivery/manifest.json)
+          echo "manifest_sha256=${hash%% *}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           if-no-files-found: error
@@ -84,10 +91,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -m tools.draft check
-      - name: Firmar el manifiesto con OIDC
+      - name: Comprobar los tres archivos, firmar con OIDC y verificar la firma
+        env:
+          APPROVED_MANIFEST: ${{ needs.validate.outputs.manifest_sha256 }}
         run: |
-          cosign sign-blob --yes --bundle delivery/manifest.sigstore.json delivery/manifest.json
-          python3 -m tools.release verify "$GITHUB_SHA" delivery
+          python3 -m tools.release sign "$GITHUB_SHA" delivery --approved-manifest-sha256 "$APPROVED_MANIFEST"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           if-no-files-found: error

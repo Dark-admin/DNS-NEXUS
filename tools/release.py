@@ -1,10 +1,12 @@
 """Preparación reproducible y verificación de la entrega desde un clon de confianza."""
 import argparse
 import hashlib
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 from tools import package
@@ -29,10 +31,10 @@ def metadata(directory, commit):
     root, files = package.sources(commit)
     if root + ".zip" != ZIP:
         raise ValueError("La versión del script no coincide con la etiqueta prevista")
-    path = directory / ZIP
-    with zipfile.ZipFile(path) as archive:
+    data = (directory / ZIP).read_bytes()
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
         package.verify(archive, commit, root, files)
-    zip_hash = digest(path.read_bytes())
+    zip_hash = digest(data)
     sums = f"{zip_hash}  {ZIP}\n".encode()
     document = {
         "repository": REPO, "version": TAG[1:], "tag": TAG, "commit": commit,
@@ -57,13 +59,43 @@ def check_contents(directory, commit):
         raise ValueError("Manifiesto ajeno a la revisión o al ZIP")
     if (directory / SUMS).read_bytes() != sums:
         raise ValueError("SHA256SUMS alterado")
+    return manifest
+
+
+def require_files(directory, names):
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError("Directorio de entrega inválido")
+    if {p.name for p in directory.iterdir()} != set(names):
+        raise ValueError("Conjunto de archivos incorrecto")
+    if any(p.is_symlink() or not p.is_file() for p in directory.iterdir()):
+        raise ValueError("Se requieren archivos regulares")
+
+
+def sign_oidc(manifest, bundle):
+    subprocess.run(["cosign", "sign-blob", "--yes", "--bundle", str(bundle),
+                    str(manifest)], check=True)
+
+
+def sign(directory, commit, approved_digest, signer=sign_oidc):
+    require_files(directory, (ZIP, SUMS, MANIFEST))
+    manifest = check_contents(directory, commit)
+    if digest(manifest) != approved_digest:
+        raise ValueError("El manifiesto no coincide con el aprobado en validación")
+    # Entregar a Cosign los bytes comprobados sin reabrir la entrada descargada.
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / MANIFEST
+        bundle = Path(tmp) / BUNDLE
+        source.write_bytes(manifest)
+        signer(source, bundle)
+        signature = bundle.read_bytes()
+        if not signature:
+            raise ValueError("Firma vacía")
+        with (directory / BUNDLE).open("xb") as output:
+            output.write(signature)
 
 
 def verify(directory, commit):
-    if {p.name for p in directory.iterdir()} != set(ASSETS):
-        raise ValueError("Conjunto de archivos incorrecto")
-    if any(p.is_symlink() or not p.is_file() for p in directory.iterdir()):
-        raise ValueError("Se requieren cuatro archivos regulares")
+    require_files(directory, ASSETS)
     subprocess.run([
         "cosign", "verify-blob", "--bundle", str(directory / BUNDLE),
         "--certificate-identity", IDENTITY, "--certificate-oidc-issuer", ISSUER,
@@ -75,8 +107,15 @@ def verify(directory, commit):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["prepare", "verify"])
+    parser.add_argument("command", choices=["prepare", "sign", "verify"])
     parser.add_argument("commit")
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--approved-manifest-sha256")
     args = parser.parse_args()
-    (prepare if args.command == "prepare" else verify)(args.directory, args.commit)
+    if args.command == "sign":
+        if not args.approved_manifest_sha256:
+            parser.error("Falta el SHA256 del manifiesto validado")
+        sign(args.directory, args.commit, args.approved_manifest_sha256)
+        verify(args.directory, args.commit)
+    else:
+        (prepare if args.command == "prepare" else verify)(args.directory, args.commit)

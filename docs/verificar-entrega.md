@@ -61,6 +61,16 @@ usan respuestas simuladas. Nada de esto certifica un token OIDC real.
 
 ## Controles previos a un borrador futuro
 
+El trabajo de validación conserva el SHA256 del manifiesto como salida de
+GitHub Actions, separado de los archivos transferidos. Antes de firmar,
+el trabajo de firma exige exactamente el ZIP, SHA256SUMS y manifest.json
+como archivos regulares. Contrasta su contenido con el commit y la huella
+de validación. Un ZIP reempaquetado con sumas recalculadas también se rechaza
+si cambia esa huella. Cosign recibe una copia temporal de los bytes ya
+validados. Después se verifican la firma, la identidad y los cuatro archivos
+antes de transferir el paquete de firma. Estas comprobaciones dependen de
+que el trabajo de validación y la revisión autorizada sean de confianza.
+
 1. Revisa el SHA final, vuelve a probar la reversión y registra su evidencia.
    Una fusión cambia el SHA. Comprueba que la CI de push a main pasó para el
    mismo SHA. Registra el ID numérico de esa ejecución.

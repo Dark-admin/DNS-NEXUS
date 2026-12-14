@@ -33,10 +33,28 @@ def main(commit):
         config.write_text('{"mediaType":"application/vnd.dev.sigstore.signingconfig.v0.2+json"}')
         folder = work / "candidate"
         r.prepare(folder, commit)
+        approved = r.digest((folder / r.MANIFEST).read_bytes())
+
+        def unexpected_sign(*_):
+            raise RuntimeError("Se intentó firmar una entrada alterada")
+
+        for name in (r.ZIP, r.SUMS, r.MANIFEST):
+            path = folder / name
+            original = path.read_bytes()
+            path.write_bytes(original + b"!")
+            reject("antes de firmar " + name,
+                   lambda: r.sign(folder, commit, approved, unexpected_sign),
+                   (ValueError, zipfile.BadZipFile))
+            path.write_bytes(original)
+
         for key in ("test", "other"):
             run("cosign", "generate-key-pair", "--output-key-prefix", str(work / key))
-        run("cosign", "sign-blob", "--key", str(work / "test.key"), "--signing-config",
-            str(config), "--bundle", str(folder / r.BUNDLE), str(folder / r.MANIFEST))
+
+        def local_sign(manifest, bundle):
+            run("cosign", "sign-blob", "--key", str(work / "test.key"), "--signing-config",
+                str(config), "--bundle", str(bundle), str(manifest))
+
+        r.sign(folder, commit, approved, local_sign)
 
         def local_verify(directory, key="test"):
             # Solo las claves efímeras del ensayo carecen de registro público.

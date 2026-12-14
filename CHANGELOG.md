@@ -4,6 +4,8 @@
 
 ### Preparación de la entrega
 
+- Antes de invocar a Cosign se cotejan el ZIP, las sumas y el manifiesto
+  con Git y con la huella retenida por el trabajo de validación.
 - Añade un ensayo sin red, un manifiesto con SHA256 por archivo y un
   verificador con identidad de GitHub Actions, etiqueta y SHA explícitos.
 - Separa la validación, la firma OIDC y el borrador manual. No se habilita

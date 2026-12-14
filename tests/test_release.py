@@ -1,8 +1,10 @@
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+import zipfile
 
 from tools import draft, release as r
 
@@ -42,6 +44,94 @@ class GateTests(unittest.TestCase):
                       [self.ref, self.ci, [[], [{"tag_name": r.TAG}]]]):
             with patch.object(draft, "api", side_effect=calls), self.assertRaises(ValueError):
                 draft.gate(self.env)
+
+
+class BeforeSigningTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.root = r.ZIP[:-4]
+        self.files = {"README.md": b"contenido aprobado\n"}
+        sources = patch.object(r.package, "sources", return_value=(self.root, self.files))
+        sources.start()
+        self.addCleanup(sources.stop)
+        self.build()
+        self.approved = r.digest((self.folder / r.MANIFEST).read_bytes())
+
+    def build(self, compression=zipfile.ZIP_STORED):
+        with zipfile.ZipFile(self.folder / r.ZIP, "w", compression=compression) as archive:
+            archive.comment = SHA.encode()
+            archive.writestr(self.root + "/", b"")
+            archive.writestr(self.root + "/README.md", self.files["README.md"])
+        sums, manifest = r.metadata(self.folder, SHA)
+        (self.folder / r.SUMS).write_bytes(sums)
+        (self.folder / r.MANIFEST).write_bytes(manifest)
+
+    def blocked(self, expected=None, sha=SHA):
+        signer = Mock()
+        with patch.object(subprocess, "run") as run, self.assertRaises((ValueError, zipfile.BadZipFile)):
+            r.sign(self.folder, sha, self.approved if expected is None else expected, signer)
+        signer.assert_not_called()
+        run.assert_not_called()
+
+    def test_each_altered_or_missing_input_stops_before_cosign(self):
+        for name in (r.ZIP, r.MANIFEST, r.SUMS):
+            path = self.folder / name
+            data = path.read_bytes()
+            with self.subTest(altered=name):
+                path.write_bytes(data + b"!")
+                self.blocked()
+            with self.subTest(missing=name):
+                path.unlink()
+                self.blocked()
+            path.write_bytes(data)
+        self.assertFalse((self.folder / r.BUNDLE).exists())
+
+    def test_repacked_candidate_with_consistent_new_metadata_is_rejected(self):
+        self.build(zipfile.ZIP_DEFLATED)
+        r.check_contents(self.folder, SHA)
+        self.blocked()
+
+    def test_commit_pin_and_exact_file_set_are_required(self):
+        self.blocked(sha="b" * 40)
+        self.blocked(expected="")
+        self.blocked(expected="0" * 64)
+        for name in (r.BUNDLE, "extra"):
+            (self.folder / name).write_bytes(b"unexpected")
+            self.blocked()
+            (self.folder / name).unlink()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Enlaces POSIX")
+    def test_symlink_is_rejected_even_with_correct_bytes(self):
+        with tempfile.TemporaryDirectory() as other:
+            path = self.folder / r.MANIFEST
+            target = Path(other) / path.name
+            target.write_bytes(path.read_bytes())
+            path.unlink()
+            path.symlink_to(target)
+            self.blocked()
+
+    def test_signs_verified_bytes_once_even_if_the_input_changes(self):
+        def fake_cosign(command, check):
+            self.assertTrue(check)
+            self.assertEqual(command[:2], ["cosign", "sign-blob"])
+            (self.folder / r.MANIFEST).write_bytes(b"changed")
+            self.assertEqual(r.digest(Path(command[-1]).read_bytes()), self.approved)
+            Path(command[command.index("--bundle") + 1]).write_bytes(b"test-bundle")
+        with patch.object(subprocess, "run", side_effect=fake_cosign) as run:
+            r.sign(self.folder, SHA, self.approved)
+            run.assert_called_once()
+        with self.assertRaises(ValueError):
+            r.check_contents(self.folder, SHA)
+
+    def test_signer_failure_never_leaves_a_partial_bundle(self):
+        def fail(manifest, bundle):
+            bundle.write_bytes(b"partial")
+            raise subprocess.CalledProcessError(1, "cosign")
+        with self.assertRaises(subprocess.CalledProcessError):
+            r.sign(self.folder, SHA, self.approved, fail)
+        self.assertFalse((self.folder / r.BUNDLE).exists())
 
 
 class ReleaseTests(unittest.TestCase):
