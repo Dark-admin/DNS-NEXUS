@@ -2,6 +2,17 @@
 
 ## 4.8.0 — sin publicar
 
+### Preparación de la entrega
+
+- El flujo comprueba un informe de reversión firmado por el laboratorio,
+  con el SHA y ZIP exactos, cinco fases y dos reinicios distintos.
+- Antes de invocar a Cosign se cotejan el ZIP, las sumas y el manifiesto
+  con Git y con la huella retenida por el trabajo de validación.
+- Añade un ensayo sin red, un manifiesto con SHA256 por archivo y un
+  verificador con identidad de GitHub Actions, etiqueta y SHA explícitos.
+- Separa la validación, la firma OIDC y el borrador manual. No se habilita
+  la promoción automática a una publicación pública.
+
 ### Empaquetado y pruebas
 
 - Genera y verifica un ZIP desde el SHA completo de un commit. La CI ejecuta

@@ -1,0 +1,141 @@
+name: Preparar borrador de DNS-NEXUS
+on:
+  workflow_dispatch:
+    inputs:
+      approved_sha:
+        description: SHA completo aprobado de v4.8.0
+        required: true
+        type: string
+      ci_run:
+        description: ID numérico de la CI de main
+        required: true
+        type: string
+      rollback_report:
+        description: Informe canónico del laboratorio en base64
+        required: true
+        type: string
+      rollback_signature:
+        description: Firma Ed25519 del informe en base64
+        required: true
+        type: string
+      confirmation:
+        description: Escribe v4.8.0 para autorizar firma pública y borrador
+        required: true
+        type: string
+
+permissions: {}
+concurrency:
+  group: dns-nexus-release-480
+  cancel-in-progress: false
+
+env:
+  APPROVED_SHA: ${{ inputs.approved_sha }}
+  CI_RUN: ${{ inputs.ci_run }}
+  ROLLBACK_REPORT: ${{ inputs.rollback_report }}
+  ROLLBACK_SIGNATURE: ${{ inputs.rollback_signature }}
+  ROLLBACK_PUBLIC_KEY: ${{ vars.ROLLBACK_PUBLIC_KEY }}
+  CONFIRM_DRAFT: ${{ inputs.confirmation }}
+
+jobs:
+  validate:
+    outputs:
+      manifest_sha256: ${{ steps.prepare.outputs.manifest_sha256 }}
+    if: >-
+      github.repository == 'Dark-admin/DNS-NEXUS' &&
+      github.ref == 'refs/tags/v4.8.0' && github.ref_protected &&
+      github.sha == inputs.approved_sha && inputs.confirmation == 'v4.8.0'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Preparar la entrega y conservar la huella fuera del artefacto
+        id: prepare
+        run: |
+          python3 -m tools.release prepare "$GITHUB_SHA" delivery
+          hash=$(sha256sum delivery/manifest.json)
+          echo "manifest_sha256=${hash%% *}" >> "$GITHUB_OUTPUT"
+      - name: Exigir evidencia firmada de reversión, etiqueta y CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m tools.draft check
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          if-no-files-found: error
+          retention-days: 1
+          name: candidate
+          path: delivery/
+
+  sign:
+    needs: validate
+    runs-on: ubuntu-24.04
+    environment: release-sign
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate
+          path: delivery
+      - name: Instalar Cosign 3.1.6 verificado
+        run: |
+          curl -fsSL --retry 3 https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64 -o "$RUNNER_TEMP/cosign"
+          echo "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  $RUNNER_TEMP/cosign" | sha256sum -c -
+          chmod 755 "$RUNNER_TEMP/cosign"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Validar etiqueta, CI, revisión y disponibilidad
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m tools.draft check
+      - name: Comprobar los tres archivos, firmar con OIDC y verificar la firma
+        env:
+          APPROVED_MANIFEST: ${{ needs.validate.outputs.manifest_sha256 }}
+        run: |
+          python3 -m tools.release sign "$GITHUB_SHA" delivery --approved-manifest-sha256 "$APPROVED_MANIFEST"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          if-no-files-found: error
+          retention-days: 1
+          name: signature
+          path: delivery/manifest.sigstore.json
+
+  draft:
+    needs: sign
+    runs-on: ubuntu-24.04
+    environment: release-draft
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate
+          path: delivery
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signature
+          path: delivery
+      - name: Instalar Cosign 3.1.6 verificado
+        run: |
+          curl -fsSL --retry 3 https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64 -o "$RUNNER_TEMP/cosign"
+          echo "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  $RUNNER_TEMP/cosign" | sha256sum -c -
+          chmod 755 "$RUNNER_TEMP/cosign"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Crear borrador y comprobar los cuatro archivos descargados
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m tools.draft draft

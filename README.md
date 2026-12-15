@@ -235,7 +235,9 @@ commit. Ambos imprimen su SHA256 tras comprobar la revisión, las rutas,
 los bytes de cada archivo y los finales LF. Solo se incluyen archivos
 registrados en ese commit. El ZIP contiene fuentes, pruebas, documentación,
 recursos y licencias. Ejecuta el script con Bash, ya que la extracción
-no requiere conservar permisos ejecutables. La firma sigue pendiente.
+no requiere conservar permisos ejecutables. Consulta el
+[ensayo de firma y verificación de la entrega](docs/verificar-entrega.md).
+Este paquete de desarrollo sigue sin firma oficial.
 
 ### Comprobar el firewall
 
