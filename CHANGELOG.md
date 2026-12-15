@@ -2,6 +2,12 @@
 
 ## 4.8.0 — sin publicar
 
+### Empaquetado y pruebas
+
+- Genera y verifica un ZIP desde el SHA completo de un commit. La CI ejecuta
+  las pruebas sobre extracciones nuevas, incluidos el cortafuegos aislado y
+  el menú instalado. La firma y la publicación se harán por separado.
+
 ### Identidad y compatibilidad
 
 - El menú declara 4.8.0 en el propio script y funciona sin Git ni archivos
@@ -9,8 +15,8 @@
   declaración. La CI contrasta las etiquetas de versión con el script.
 - Se mantiene el esquema JSON 1. La CI prueba el panel y el menú en ambos
   sentidos con la revisión 4.7 de desarrollo `d3bae3e` que ya incluía JSON.
-- Se documenta cómo identificar una copia por commit y SHA256. El empaquetado
-  y la firma de una entrega quedan pendientes.
+- Se documenta cómo identificar una copia por commit y SHA256. La firma de una
+  entrega queda pendiente.
 
 ### Cambios acumulados desde la etiqueta v4.7
 

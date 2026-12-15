@@ -17,7 +17,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Construir y verificar el ZIP en una carpeta nueva
+        run: |
+          python3 tools/package.py "$(git rev-parse HEAD)" --extract "$RUNNER_TEMP/paquete"
+          echo "TREE=$(realpath "$RUNNER_TEMP"/paquete/DNS-NEXUS-*)" >> "$GITHUB_ENV"
       - name: Validar versión declarada y etiqueta
+        working-directory: ${{ env.TREE }}
         id: product
         run: |
           version=$(sed -n 's/^NEXO_VERSION="\(.*\)"$/\1/p' nexo-dns.sh)
@@ -30,14 +36,18 @@ jobs:
       - name: Instalar ShellCheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck nftables
       - name: Validar sintaxis
+        working-directory: ${{ env.TREE }}
         run: |
           bash -n nexo-dns.sh
           bash -n tests/test_firewall_namespace.sh
       - name: Ejecutar ShellCheck
+        working-directory: ${{ env.TREE }}
         run: shellcheck -S warning nexo-dns.sh tests/test_firewall_namespace.sh
       - name: Probar firewall real en namespace aislado
+        working-directory: ${{ env.TREE }}
         run: sudo bash tests/test_firewall_namespace.sh
       - name: Probar portadas de ambos motores sin root ni color
+        working-directory: ${{ env.TREE }}
         run: |
           NO_COLOR=1 TERM=xterm NEXO_ENGINE=pihole NEXO_LOGO=mini bash nexo-dns.sh banner > /tmp/banner-pihole.txt
           NO_COLOR=1 TERM=xterm NEXO_ENGINE=adguard NEXO_LOGO=mini bash nexo-dns.sh banner > /tmp/banner-adguard.txt
@@ -49,6 +59,7 @@ jobs:
         env:
           VERSION: ${{ steps.product.outputs.version }}
       - name: Abrir el panel instalado con sudo en un terminal
+        working-directory: ${{ env.TREE }}
         env:
           VERSION: ${{ steps.product.outputs.version }}
         run: |
@@ -56,7 +67,7 @@ jobs:
           # Última revisión 4.7 con soporte JSON antes de preparar 4.8.0.
           base=d3bae3e84077c675990aa910d1d3fc5a32760680
           previous=$(mktemp -d)
-          git archive "$base" dashboard.py nexo-dns.sh | tar -x -C "$previous"
+          git -C "$GITHUB_WORKSPACE" archive "$base" dashboard.py nexo-dns.sh | tar -x -C "$previous"
           sudo bash nexo-dns.sh install-menu
           sudo python3 - "$previous" <<'PY'
           import importlib.util
@@ -118,6 +129,8 @@ jobs:
             os: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
@@ -128,7 +141,13 @@ jobs:
           tomli==2.2.1 --hash=sha256:cb55c73c5f4408779d0cf3eef9f762b9c9f147a77de7b258bef0a5628adc85cc
           REQ
           python -c "import tomli"
+      - name: Construir y verificar el ZIP con el Python de la matriz
+        run: |
+          python tools/package.py "$(git rev-parse HEAD)" --extract "$RUNNER_TEMP/paquete"
+          echo "TREE=$(realpath "$RUNNER_TEMP"/paquete/DNS-NEXUS-*)" >> "$GITHUB_ENV"
       - name: Compilar
-        run: python -m compileall -q dashboard.py tests
+        working-directory: ${{ env.TREE }}
+        run: python -m compileall -q dashboard.py tests tools
       - name: Ejecutar pruebas
+        working-directory: ${{ env.TREE }}
         run: python -m unittest discover -s tests -v

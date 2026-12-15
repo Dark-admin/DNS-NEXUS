@@ -1,4 +1,4 @@
-# Atajos de desarrollo. `make check` ejecuta lo mismo que la CI.
+# Comprobaciones locales sin sudo. La CI también valida el ZIP y la instalación.
 SHELL := /bin/bash
 PYTHON ?= python3
 SHELLCHECK ?= shellcheck
@@ -8,7 +8,7 @@ SHELLCHECK ?= shellcheck
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-16s %s\n", $$1, $$2}'
 
-check: check-bash check-shellcheck check-python ## Todo lo que exige la CI
+check: check-bash check-shellcheck check-python ## Sintaxis, ShellCheck y suite local con un intérprete
 
 check-bash: ## Sintaxis de los scripts Bash
 	bash -n nexo-dns.sh
@@ -18,7 +18,7 @@ check-shellcheck: ## ShellCheck con el umbral de la CI
 	$(SHELLCHECK) -S warning nexo-dns.sh tests/test_firewall_namespace.sh
 
 check-python: ## Compilación y pruebas de Python
-	$(PYTHON) -m compileall -q dashboard.py tests
+	$(PYTHON) -m compileall -q dashboard.py tests tools
 	$(PYTHON) -m unittest discover -s tests -v
 
 test: check-python ## Alias de las pruebas Python

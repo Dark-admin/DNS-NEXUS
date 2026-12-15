@@ -34,17 +34,17 @@ wsl -- bash -lc 'cd /mnt/c/ruta/al/repo && make check'
 make check
 ```
 
-Ejecuta lo mismo que la CI:
+El objetivo local ejecuta estas comprobaciones con un intérprete:
 
 ```bash
 bash -n nexo-dns.sh
 bash -n tests/test_firewall_namespace.sh
 shellcheck -S warning nexo-dns.sh tests/test_firewall_namespace.sh
-python3 -m compileall -q dashboard.py tests
+python3 -m compileall -q dashboard.py tests tools
 python3 -m unittest discover -s tests -v
 ```
 
-La CI añade dos pruebas que necesitan `sudo` y por eso no están en `make check`:
+La CI prueba el ZIP extraído con Python 3.8 y 3.12 y añade dos pruebas que necesitan `sudo` y por eso no están en `make check`:
 el firewall real en namespaces y la instalación del menú. Si tu cambio toca
 `fw_*`, `install_menu` o los accesos `menu` / `menú`, dilo en el PR para que se
 revisen con atención.
