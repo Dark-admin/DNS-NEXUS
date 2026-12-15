@@ -34,7 +34,7 @@ body:
     attributes:
       label: Versión de Nexo DNS
       description: Salida de `bash nexo-dns.sh --version`.
-      placeholder: nexo-dns 4.7
+      placeholder: nexo-dns X.Y.Z
     validations:
       required: true
 

@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -14,6 +15,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Validar versión declarada y etiqueta
+        id: product
+        run: |
+          version=$(sed -n 's/^NEXO_VERSION="\(.*\)"$/\1/p' nexo-dns.sh)
+          [[ "$version" =~ ^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$ ]]
+          test "$(bash nexo-dns.sh --version)" = "nexo-dns $version"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Instalar ShellCheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck nftables
       - name: Validar sintaxis
@@ -30,13 +43,24 @@ jobs:
           NO_COLOR=1 TERM=xterm NEXO_ENGINE=adguard NEXO_LOGO=mini bash nexo-dns.sh banner > /tmp/banner-adguard.txt
           grep -q "Pi-hole.*Unbound.*Tailscale" /tmp/banner-pihole.txt
           grep -q "AdGuard Home.*Unbound.*Tailscale" /tmp/banner-adguard.txt
-          grep -q "nexo-dns v4.7" /tmp/banner-adguard.txt
-          test "$(bash nexo-dns.sh --version)" = "nexo-dns 4.7"
+          for engine in pihole adguard; do
+            grep -Fq "nexo-dns v$VERSION " "/tmp/banner-$engine.txt"
+          done
+        env:
+          VERSION: ${{ steps.product.outputs.version }}
       - name: Abrir el panel instalado con sudo en un terminal
+        env:
+          VERSION: ${{ steps.product.outputs.version }}
         run: |
-          expected_version=$(bash nexo-dns.sh --version)
+          expected_version="nexo-dns $VERSION"
+          # Última revisión 4.7 con soporte JSON antes de preparar 4.8.0.
+          base=d3bae3e84077c675990aa910d1d3fc5a32760680
+          previous=$(mktemp -d)
+          git archive "$base" dashboard.py nexo-dns.sh | tar -x -C "$previous"
           sudo bash nexo-dns.sh install-menu
-          sudo python3 - <<'PY'
+          sudo python3 - "$previous" <<'PY'
+          import importlib.util
+          import sys
           import shutil
           import subprocess
           import tempfile
@@ -47,17 +71,30 @@ jobs:
           for path in (installed, *installed.parents):
               info = path.lstat()
               print(f"{path}: uid={info.st_uid}, modo={info.st_mode & 0o777:o}")
-          with tempfile.TemporaryDirectory(dir="/root") as directory:
-              fixture = Path(directory) / "menu"
-              shutil.copy2(installed, fixture)
-              dashboard.NEXO_MENU = str(fixture)
-              assert dashboard.menu_supports_status_json(), "Menú gestionado sin capacidad JSON"
-              if dashboard.read_nexo_status() is None:
-                  result = subprocess.run(
-                      [str(fixture), "status", "--json"],
-                      capture_output=True, text=True, timeout=10,
-                  )
-                  raise AssertionError((result.returncode, result.stdout, result.stderr))
+          previous = Path(sys.argv[1])
+          spec = importlib.util.spec_from_file_location("previous_panel", previous / "dashboard.py")
+          old = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(old)
+          for label, panel, source in (
+              ("actual / actual", dashboard, installed),
+              ("anterior / actual", old, installed),
+              ("actual / anterior", dashboard, previous / "nexo-dns.sh"),
+          ):
+              with tempfile.TemporaryDirectory(dir="/root") as directory:
+                  fixture = Path(directory) / "menu"
+                  shutil.copy2(source, fixture)
+                  if source != installed:
+                      fixture.chmod(0o755)
+                  panel.NEXO_MENU = str(fixture)
+                  assert panel.menu_supports_status_json(), label
+                  data = panel.read_nexo_status()
+                  if data is None or data["schema_version"] != 1:
+                      result = subprocess.run(
+                          [str(fixture), "status", "--json"],
+                          capture_output=True, text=True, timeout=10,
+                      )
+                      raise AssertionError((label, result.returncode, result.stdout, result.stderr))
+                  print("Panel / menú:", label, "OK")
           PY
           cd /tmp
           test "$(sudo menu --version)" = "$expected_version"
@@ -84,6 +121,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Habilitar la prueba de restauración TOML en Python 3.8
+        if: matrix.python-version == '3.8'
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r /dev/stdin <<'REQ'
+          tomli==2.2.1 --hash=sha256:cb55c73c5f4408779d0cf3eef9f762b9c9f147a77de7b258bef0a5628adc85cc
+          REQ
+          python -c "import tomli"
       - name: Compilar
         run: python -m compileall -q dashboard.py tests
       - name: Ejecutar pruebas

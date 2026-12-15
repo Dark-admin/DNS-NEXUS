@@ -2,6 +2,9 @@
 """
 dashboard.py - Panel web para Pi-hole o AdGuard Home + Unbound
 Autor: nexo (Dark)
+La versión de producto se consulta con nexo-dns.sh --version del mismo árbol.
+
+Historial del panel:
 v4.6 - Diagnósticos de zona raíz y confianza, más protección de AdGuard.
 v4.5 - Verificaciones efectivas, instantáneas y plazo total de lectura HTTP.
 v4.4 - Solo lectura por defecto, autenticación privada y conexiones limitadas.

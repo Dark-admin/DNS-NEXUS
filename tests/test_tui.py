@@ -11,7 +11,34 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "nexo-dns.sh"
 
 
+def declared_version():
+    declarations = re.findall(r'^NEXO_VERSION="([^"]*)"$', SCRIPT.read_text(encoding="utf-8"), re.M)
+    component = r"(?:0|[1-9][0-9]*)"
+    if len(declarations) != 1 or not re.fullmatch(rf"{component}\.{component}\.{component}", declarations[0]):
+        raise ValueError("Se espera una única NEXO_VERSION en formato X.Y.Z")
+    return declarations[0]
+
+
 class TuiBrandTests(unittest.TestCase):
+    def test_version_matches_candidate_and_runs_standalone(self):
+        version = declared_version()
+        changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        candidate = next(line for line in changelog.splitlines() if line.startswith("## "))
+        self.assertEqual(candidate.split()[1], version)
+        with tempfile.TemporaryDirectory() as directory:
+            standalone = Path(directory) / "nexo-dns.sh"
+            standalone.write_bytes(SCRIPT.read_bytes())
+            for flag in ("-v", "--version"):
+                with self.subTest(flag=flag):
+                    result = subprocess.run(
+                        ["bash", standalone.name, flag], cwd=directory,
+                        capture_output=True, text=True, timeout=30, check=True,
+                    )
+                    self.assertEqual(result.stdout, f"nexo-dns {version}\n")
+
+    def assert_banner_version(self, output):
+        self.assertEqual(re.findall(r"nexo-dns v([^\s│]+)", output), [declared_version()])
+
     def banner(self, engine, layout):
         env = os.environ.copy()
         env.update({
@@ -42,6 +69,8 @@ class TuiBrandTests(unittest.TestCase):
         self.assertEqual(0, adguard.returncode, adguard.stderr)
         self.assertIn("Pi-hole • Unbound • Tailscale", pihole.stdout)
         self.assertIn("AdGuard Home • Unbound • Tailscale", adguard.stdout)
+        self.assert_banner_version(pihole.stdout)
+        self.assert_banner_version(adguard.stdout)
         self.assertNotEqual(pihole.stdout, adguard.stdout)
         self.assert_box_is_aligned(pihole.stdout)
         self.assert_box_is_aligned(adguard.stdout)
@@ -51,7 +80,7 @@ class TuiBrandTests(unittest.TestCase):
             with self.subTest(layout=layout):
                 result = self.banner("adguard", layout)
                 self.assertEqual(0, result.returncode, result.stderr)
-                self.assertIn("nexo-dns v4.7", result.stdout)
+                self.assert_banner_version(result.stdout)
                 self.assert_box_is_aligned(result.stdout)
 
     def test_invalid_engine_override_is_rejected(self):
@@ -106,15 +135,13 @@ cp nexo-dns.sh "$TEST_BIN/original.sh"
 install_menu_shortcuts "$TEST_BIN" "$TEST_BIN/original.sh"
 install_menu_shortcuts "$TEST_BIN" "$TEST_BIN/original.sh"
 rm "$TEST_BIN/original.sh"
-cd /
+cd /tmp
 "$TEST_BIN/menu" --version
 "$TEST_BIN/menú" --version
 '''], cwd=ROOT, env=env, capture_output=True, text=True, timeout=10,
             )
             self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-            expected_version = subprocess.check_output(
-                ["bash", str(SCRIPT), "--version"], cwd=ROOT, text=True,
-            ).strip()
+            expected_version = f"nexo-dns {declared_version()}"
             self.assertEqual(2, result.stdout.splitlines().count(expected_version))
             self.assertEqual("menu", os.readlink(Path(directory) / "menú"))
 
