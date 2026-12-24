@@ -53,8 +53,8 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def run(*args, timeout=60, data=None):
-    return subprocess.run(args, check=True, timeout=timeout, input=data,
+def run(*args, timeout=60):
+    return subprocess.run(args, check=True, timeout=timeout, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE).stdout.strip()
 
 
@@ -78,9 +78,11 @@ def inspect(path):
                 attrs={k: os.getxattr(path, k).hex() for k in os.listxattr(path)})
 
 
-def check_menu(data):
-    require(data.splitlines()[1:2] == [MARK], "Menú ajeno a Nexo")
-    run("/bin/bash", "-n", data=data)
+def check_menu(path):
+    require(path.read_bytes().splitlines()[1:2] == [MARK], "Menú ajeno a Nexo")
+    # Bash lee el script en bloques al pasar la ruta. Por stdin, la lectura
+    # byte a byte puede consumir el plazo de reversión en ARM emulado.
+    run("/bin/bash", "-n", "--", path)
 
 
 def snapshot():
@@ -90,7 +92,7 @@ def snapshot():
     require(alias.is_symlink() and alias.lstat().st_uid == 0
             and os.readlink(alias) == MENU.name, "Enlace menú inesperado")
     result = {name: inspect(path) for name, path in FILES.items()}
-    check_menu(MENU.read_bytes())
+    check_menu(MENU)
     return result
 
 
@@ -236,7 +238,6 @@ def unit(op):
 
 def stage(op, data):
     require(data.keys() == FILES.keys(), "Conjunto de archivos incompleto")
-    check_menu(data["nexo-dns.sh"])
     compile(data["dashboard.py"], "dashboard.py", "exec")
     before = snapshot()
     target = {}
@@ -248,6 +249,7 @@ def stage(op, data):
         require(inspect(old) == before[name], f"Cambio simultáneo: {name}")
         put(new, data=data[name], mode=0o755 if live == MENU else 0o644)
         target[name] = inspect(new)
+    check_menu(op / "candidate" / "nexo-dns.sh")
     require(snapshot() == before, "Cambios simultáneos")
     return before, target
 

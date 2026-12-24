@@ -105,6 +105,18 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(self.old, u.snapshot())
         self.assertIsNone(u.pending())
 
+    def test_syntax_check_reads_staged_file_before_arming(self):
+        bad = dict(self.new)
+        bad["nexo-dns.sh"] += b"if true; then\n"
+        with patch.object(u, "run", wraps=self.real_run) as calls:
+            with self.assertRaises(subprocess.CalledProcessError):
+                u.apply(bad, 900)
+        argv = calls.call_args.args
+        self.assertEqual(argv[:3], ("/bin/bash", "-n", "--"))
+        self.assertEqual(argv[3].read_bytes(), bad["nexo-dns.sh"])
+        self.assertIsNone(u.pending())
+        self.assertEqual(u.snapshot(), self.old)
+
     def fail_timer(self, *args, **kw):
         if args[0] == "systemd-run":
             raise subprocess.CalledProcessError(1, args)
