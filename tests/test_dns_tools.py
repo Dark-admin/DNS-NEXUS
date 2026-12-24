@@ -500,17 +500,16 @@ parse_optimize_args && write_unbound_conf
             conf = Path(folder, 'unbound.conf')
             code = r'''
 UNBOUND_CONF=$TEST_UNBOUND; IS_VPS=0
-detect_adguard() { AGH_PRESENT=1; AGH_READY=1; }
-detect_hw() { RAM_MB=900; }
+agh_has_admin() { :; }
+agh_port() { echo 80; }
+agh_ensure_bind() { :; }
 agh_no_client_upstreams() { :; }
-systemctl() { :; }
 agh_set_list() { :; }
 agh_put() { :; }
 agh_validate_config() { :; }
-sleep() { :; }
 agh_set() { if [[ $2 == cache_ttl_min ]]; then printf 'ttl=%s\n' "$3"; fi; }
 printf 'server:\n  cache-min-ttl: %s\n' "$TEST_OLD_TTL" > "$UNBOUND_CONF"
-configure_adguard
+agh_build_profile . 8388608 0
 '''
             for current, expected in ((300, 120), (120, 120), (60, 60), (0, 0)):
                 with self.subTest(current=current):

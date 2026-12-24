@@ -1,5 +1,13 @@
 # Cambios
 
+**Gestión de filtros · cambios pendientes de versión**
+
+- El instalador y el menú permiten crear el administrador de AdGuard Home
+  por terminal o mediante el asistente local por SSH.
+- El cambio de motor y la reoptimización de AdGuard comprueban el DNS en
+  las IPv4 de la LAN. La reversión conserva los ajustes guardados al parar.
+- La opción 8 permite elegir listas adicionales para ambos filtros.
+
 ## 4.8.0 — sin publicar
 
 ### Preparación de la entrega

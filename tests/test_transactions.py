@@ -1,9 +1,14 @@
 """Ejercita transacciones DNS con ficheros temporales y systemd simulado."""
+import contextlib
+import io
+import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import warnings
+from unittest import mock
 from platform_support import requires_linux
 
 
@@ -136,8 +141,40 @@ class TransactionTests(unittest.TestCase):
 
     def shell(self, code):
         env = dict(os.environ, NO_COLOR="1", TERM="xterm", TEST_DIR=str(self.path))
-        return subprocess.run(["bash", "-c", SETUP + code], cwd=ROOT, env=env,
-                              text=True, capture_output=True, timeout=15)
+        prefix = ""
+        if os.name == "nt":
+            # Git Bash no reproduce los permisos POSIX de install -d -m 700.
+            prefix = 'TEST_DIR=$(cygpath -u "$TEST_DIR")\ninstall() { mkdir -p "${@: -1}"; }\n'
+        return subprocess.run(["bash", "-c", prefix + SETUP + code], cwd=ROOT, env=env,
+                              text=True, capture_output=True, timeout=90 if os.name == "nt" else 15)
+
+    def test_terminal_setup_local_api_and_process_identity(self):
+        script = (ROOT / "nexo-dns.sh").read_text(encoding="utf8")
+        code = script.split("agh_terminal_setup() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        for pid in ("4321", "9876"):
+            with self.subTest(pid=pid), warnings.catch_warnings(), \
+                    mock.patch("sys.argv", ["-", "5300", "8081", "setup.service"]), \
+                    mock.patch("builtins.open", mock.mock_open(read_data="tester\n")), \
+                    mock.patch("getpass.getpass", return_value="dummy-value"), \
+                    mock.patch("subprocess.check_output", side_effect=["4321", \
+                        f"ESTAB 0 0 127.0.0.1:3000 127.0.0.1:45678 users:((agh,pid={pid},fd=5))"]), \
+                    mock.patch("http.client.HTTPConnection") as http, \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                conn = http.return_value
+                conn.sock.getsockname.return_value = ("127.0.0.1", 45678)
+                conn.getresponse.return_value.status = 200
+                if pid != "4321":
+                    with self.assertRaises(SystemExit):
+                        exec(code, {})
+                    conn.request.assert_not_called()
+                else:
+                    exec(code, {})
+                    http.assert_called_once_with("127.0.0.1", 3000, timeout=20)
+                    method, path, body, _ = conn.request.call_args.args
+                    self.assertEqual((method, path), ("POST", "/control/install/configure"))
+                    self.assertEqual(json.loads(body), dict(username="tester", password="dummy-value",
+                        language="es", dns=dict(ip="127.0.0.1", port=5300), web=dict(ip="127.0.0.1", port=8081)))
+                self.assertNotIn("dummy-value", output.getvalue())
 
     def state(self, service):
         return ((self.path / (service + ".active")).exists(),
@@ -332,6 +369,143 @@ pihole_insert_adlist "$TEST_DIR/gravity.db" "https://example.test:99999/list" "I
         self.assertEqual(len(sql), 1)
         self.assertIn("'https://example.test/team''s-list','O''Brien'", sql[0])
 
+    def test_catalog_only_selected_list_and_cancellation(self):
+        result = self.shell(r'''
+ask() { case "$1" in Opción*) echo 3 ;; *) echo 7 ;; esac; }
+pihole-FTL() { :; }
+pihole_insert_adlist() { echo "$2" >> "$TEST_DIR/selected"; echo 1; }
+pihole() { :; }
+manage_lists_pihole "$CONF"
+ENGINE=adguard
+dns_transaction() { shift 2; printf '%s\n' "$@" >> "$TEST_DIR/selected"; }
+manage_lists_adguard
+yes_no() { return 1; }
+manage_lists_pihole "$CONF"
+manage_lists_adguard
+local_test() {
+  local -a selected
+  choose_blocklists 1 selected && (( ${#selected[@]} == 4 )) || return 1
+  ask() { echo '1+2'; }
+  ! choose_blocklists 3 selected
+}
+local_test
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lines = (self.path / "selected").read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(all("native.lgwebos.txt" in line for line in lines))
+
+    def test_switch_skips_invalid_yaml_and_rejects_port_collision(self):
+        result = self.shell(r'''
+AGH_READY=0
+switch_engine && exit 99
+[[ ! -e "$TEST_DIR/events" ]] || exit 98
+rm "$AGH_YAML"
+ask() { echo 2; }
+port_taken_by_other() { [[ $1 == 3000 ]]; }
+switch_engine
+''')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("No se sobrescribe", result.stdout)
+        self.assertIn("Conflicto", result.stdout)
+        self.assertEqual(self.state("pihole-FTL"), (True, False))
+        self.assertFalse(self.state("nexo-adguard-setup.service")[0])
+
+    def test_switch_terminal_install_dual_lan_and_return(self):
+        result = self.shell(r'''
+LISTEN_IP=192.168.9.10
+systemctl disable unbound
+ip() { printf '%s\n' '2: eth0 inet 192.168.9.10/24' '2: eth0 inet 192.168.9.11/24' \
+  '2: eth0 inet 192.168.20.10/24' '3: wlan0 inet 192.168.9.14/24' '2: eth0 inet 8.8.8.8/8'; }
+mv "$AGH_YAML" "$TEST_DIR/template"
+AGH_READY=0; AGH_PRESENT=0
+ask() { echo 1; }
+detect_adguard() {
+  AGH_READY=0
+  if [[ -f "$AGH_YAML" ]] && agh_has_admin; then AGH_READY=1; fi
+}
+fetch_and_run_installer() {
+  agh_setup_owned && systemctl is-active --quiet pihole-FTL || return 1
+  AGH_PRESENT=1
+}
+agh_terminal_setup() {
+  agh_setup_socket_local && cp "$TEST_DIR/template" "$AGH_YAML" || return 1
+  printf 'filtering:\n  protection_enabled: true\n  filtering_enabled: true\n' >> "$AGH_YAML"
+}
+dns_healthy() { return 0; }
+dns_query() {
+  echo "$1 $5" >> "$TEST_DIR/probes"
+  printf ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\nexample.com. 10 IN A 93.184.216.34\n'
+}
+switch_engine || exit 91
+grep -q '^ENGINE=adguard' "$CONF" && systemctl is-active --quiet AdGuardHome &&
+  systemctl is-enabled AdGuardHome && ! systemctl is-active --quiet pihole-FTL &&
+  ! systemctl is-enabled pihole-FTL || exit 92
+ENGINE=adguard
+ph_set() { :; }
+ph_get() { echo 80; }
+configure_pihole() { systemctl start pihole-FTL; }
+switch_engine
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.state("pihole-FTL"), (True, True))
+        self.assertEqual(self.state("AdGuardHome"), (False, False))
+        self.assertEqual(self.state("unbound"), (True, True))
+        yaml = (self.path / "AdGuardHome.yaml").read_text()
+        self.assertIn("127.0.0.1:5335", yaml)
+        self.assertIn("192.168.9.11", yaml)
+        self.assertNotIn("192.168.20.", yaml)
+        self.assertNotIn("192.168.9.14", yaml)
+        self.assertNotIn("0.0.0.0", yaml)
+        self.assertEqual((self.path / "probes").read_text().splitlines(),
+                         [f"192.168.9.{i} +{proto}" for i in (10, 11) for proto in ("notcp", "tcp")] * 2)
+
+    def test_switch_firewall_and_secondary_tcp_failure_restore_filter(self):
+        result = self.shell(r'''
+fw_active() { return 0; }
+fw_snapshot() { :; }
+fw_restore_snapshot() { touch "$TEST_DIR/fw-restored"; }
+engine_fw_ports() { FW_TCP="53,80"; FW_UDP="53"; }
+install_firewall_quiet() { echo "${1:-final} $FW_PENDING_TCP $FW_PENDING_UDP" >> "$TEST_DIR/fw"; }
+configure_engine() { systemctl start AdGuardHome; }
+dns_healthy() { return 0; }
+agh_lan_addresses() { local -n dst=$1; dst=(10.0.0.5 10.0.0.6); }
+dns_query() {
+  if [[ $1 == 10.0.0.6 && $5 == +tcp ]]; then return 1; fi
+  printf ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\nexample.com. 10 IN A 93.184.216.34\n'
+}
+switch_engine
+''')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("+tcp a 10.0.0.6", result.stdout)
+        self.assertIn("prepare 53,80 53", (self.path / "fw").read_text())
+        self.assertTrue((self.path / "fw-restored").is_file())
+        self.assertEqual(self.state("pihole-FTL"), (True, False))
+        self.assertEqual(self.state("AdGuardHome"), (False, False))
+
+    def test_adguard_optimize_preserves_customization_and_rolls_back_dns(self):
+        result = self.shell(r'''
+ENGINE=adguard
+systemctl stop pihole-FTL
+systemctl start AdGuardHome
+sed -i 's/- 127.0.0.1$/- 10.1.1.1/; /^dns:$/a\  cache_enabled: false' "$AGH_YAML"
+printf 'filtering:\n  protection_enabled: false\n  filtering_enabled: false\n  safe_search: {}\nfilters:\n- url: https://example.test/custom\n' >> "$AGH_YAML"
+write_unbound_conf() { :; }
+apply_unbound() { :; }
+dns_healthy() { return 0; }
+dns_transaction "unbound AdGuardHome" dns_optimize || exit 99
+touch "$TEST_DIR/AdGuardHome.persist-on-stop"
+dns_healthy() { return 1; }
+dns_transaction "unbound AdGuardHome" dns_optimize
+''')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        yaml = (self.path / "AdGuardHome.yaml").read_text()
+        for value in ("filtering_enabled: true", "protection_enabled: true", "cache_enabled: true",
+                      "safe_search: {}", "https://example.test/custom", "- 10.1.1.1", "- 127.0.0.1\n",
+                      "persistidos al detener", "name: admin"):
+            self.assertIn(value, yaml)
+        self.assertEqual(self.state("AdGuardHome"), (True, False))
+
     def test_failed_final_switch_probe_restores_previous_filter(self):
         result = self.shell(r'''
 configure_engine() { echo target-configured > "$AGH_YAML"; systemctl start "$AGH_SVC"; }
@@ -377,13 +551,22 @@ switch_engine
         result = self.shell(r'''
 ENGINE=adguard
 systemctl start "$AGH_SVC"
+touch "$TEST_DIR/AdGuardHome.persist-on-stop"
 ask() { echo 5354; }
-dns_healthy() { return 0; }
+probes=0
+dns_healthy() {
+  echo "$1" >> "$TEST_DIR/rollback-probes"
+  probes=$((probes + 1))
+  (( probes >= 2 ))
+}
 change_pihole_port
 ''')
         self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.path / "rollback-probes").read_text().splitlines(), ["53", "53"])
+        self.assertIn("Se restauró el estado anterior", result.stdout)
         self.assertEqual(self.state("AdGuardHome"), (True, False))
         self.assertIn("  port: 53\n", (self.path / "AdGuardHome.yaml").read_text())
+        self.assertIn("persistidos al detener", (self.path / "AdGuardHome.yaml").read_text())
         self.assertNotIn("5354", (self.path / "nexo-dns.conf").read_text())
 
     def test_cancelled_adguard_wizard_brings_back_pihole(self):
@@ -396,6 +579,7 @@ fetch_and_run_installer() {
   systemctl enable "$AGH_SVC"
 }
 rm "$AGH_YAML"
+ask() { echo 2; }
 install_adguard
 ''')
         self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -523,6 +707,71 @@ configure_adguard
         self.assertFalse((self.path / "AdGuardHome.service.d/99-nexo-setup.conf").exists())
         self.assertEqual(self.state("AdGuardHome"), (True, False))
         self.assertIn("  address: 127.0.0.1:80", (self.path / "AdGuardHome.yaml").read_text())
+
+    def test_engine_probe_waits_for_socket_and_rejects_permanent_failure(self):
+        result = self.shell(r'''
+ENGINE=adguard
+systemctl start "$AGH_SVC"
+calls=0
+dns_healthy() { calls=$((calls+1)); [[ "$1" == 53 && "$calls" == 7 ]]; }
+dns_verify_engine 53 || exit 11
+[[ $calls == 7 ]] || exit 12
+calls=0
+dns_healthy() { calls=$((calls+1)); return 1; }
+if dns_verify_engine 53; then exit 13; fi
+[[ $calls == 25 ]]
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_unbound_cold_start_retries_but_eventually_fails(self):
+        result = self.shell(r'''
+calls=0
+dns_healthy() { calls=$((calls+1)); [[ "$1" == 5335 && "$calls" == 4 ]]; }
+apply_unbound || exit 10
+[[ $calls == 4 ]] || exit 11
+calls=0
+dns_healthy() { calls=$((calls+1)); return 1; }
+if apply_unbound; then exit 12; fi
+[[ $calls == 8 ]]
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_rollback_checks_original_unbound_port_before_announcing_success(self):
+        result = self.shell(r'''
+break_resolver() {
+  dns_touch_service unbound "$UNBOUND_CONF"
+  UNBOUND_PORT=5533
+  return 1
+}
+dns_healthy() { echo "$1" >> "$TEST_DIR/resolver-probes"; return 1; }
+dns_transaction unbound break_resolver
+''')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual((self.path / "resolver-probes").read_text().splitlines(), ["5335"] * 8)
+        self.assertIn("Reversión incompleta", result.stdout)
+        self.assertNotIn("Se restauró el estado anterior", result.stdout)
+
+    def test_full_install_selects_setup_before_changing_services(self):
+        result = self.shell(r'''
+rm "$AGH_YAML"
+AGH_READY=0; AGH_PRESENT=0
+ask() { case "$1" in Opción*) echo 2 ;; Alta*) echo "${choice:-$2}" ;; esac; }
+dns_transaction() {
+  echo "$2 $3 ${setup_mode:-missing}" >> "$TEST_DIR/modes"
+  return 91
+}
+do_install || [[ $? == 91 ]] || exit 92
+LISTEN_IP=10.1.2.3
+ip() { echo "2: eth0 inet 10.1.2.3/24"; }
+do_install || [[ $? == 91 ]] || exit 93
+choice=2
+do_install || [[ $? == 91 ]] || exit 94
+choice=0
+do_install
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.path / "modes").read_text().splitlines(),
+                         ["dns_install adguard 2", "dns_install adguard 1", "dns_install adguard 2"])
 
     def test_failed_full_install_restores_prior_services_and_configuration(self):
         result = self.shell(r'''

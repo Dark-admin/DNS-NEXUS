@@ -26,7 +26,49 @@ Conserva el script anterior y sigue los [pasos de actualización](../README.md#a
 Si usas el panel, actualiza juntos `dashboard.py` y `assets/` desde el mismo
 commit y reinicia el proceso con tus opciones habituales.
 
-### Construir y verificar el ZIP
+## Cambiar de motor y ajustar las listas
+
+En el menú Bash, **17** cambia de motor. Si falta AdGuard Home o su
+administrador, continúa en **18**. Confirma el cambio antes de interrumpir
+Pi-hole. Si hay que descargar el instalador, el DNS anterior sigue activo
+durante la descarga. Pi-hole queda instalado, detenido y deshabilitado tras
+el cambio. La opción 17 permite volver a él.
+
+Para el alta, elige **1** y crea el administrador desde la terminal. Hace
+falta una terminal interactiva, Python 3 y una IPv4 privada local. El proceso
+temporal escucha en 127.0.0.1:3000 durante un máximo de 30 minutos. El menú
+comprueba quién atiende la conexión y usa la
+[API de instalación de AdGuard Home](https://github.com/AdguardTeam/AdGuardHome/blob/master/openapi/openapi.yaml).
+El panel web queda en localhost. Para abrirlo después desde otro equipo usa
+el túnel que muestra el menú. El alta **2** conserva el asistente web por
+SSH. Si ya existe un YAML sin administrador reconocible, revísalo antes de
+reintentar. El menú evita sustituirlo.
+
+**7** reoptimiza el motor seleccionado y Unbound. En AdGuard activa
+protección, filtrado y caché, ajusta límites según la RAM y el entorno,
+y usa Unbound local como único upstream. Sustituye bootstrap, fallback,
+archivo de upstreams y PTR externos. Revisa estos cambios antes de aceptar.
+Las excepciones por cliente con upstreams propios impiden la operación.
+El menú valida una copia con el binario instalado y conserva usuarios,
+listas, reglas e interfaces explícitas. En una LAN privada incluye los
+alias de la misma interfaz y subred. Comprueba UDP y TCP desde el servidor,
+lo que no demuestra acceso desde otros equipos ni aislamiento desde Internet.
+Ante fallo, revisa el resultado de la reversión y la ruta de copia mostrada.
+
+En **8**, el paquete original sigue en **1**, la recarga en **2** y la
+elección individual en **3**. Las cinco opciones adicionales utilizan el
+[formato Adblock de HaGeZi](https://github.com/hagezi/dns-blocklists) en
+ambos motores. Prueba una lista cada vez y comprueba el registro de consultas.
+
+| Lista | Uso y precaución |
+| --- | --- |
+| Light | Menor consumo. Se solapa con Multi y otras listas generales. |
+| Fake | Tiendas y suscripciones fraudulentas. Puede solaparse con las de seguridad. |
+| LG webOS | Telemetría de televisores LG. Comprueba las aplicaciones y los servicios del televisor. |
+| Gambling | Apuestas. Es grande y puede aumentar el uso de memoria y disco. |
+| NSFW | Dominios para adultos. Puede bloquear sitios mixtos y no garantiza control parental completo. |
+
+## Construir y verificar el ZIP
 
 Desde un clon de confianza, sustituye el valor de `sha` por los 40 caracteres
 del commit revisado. Usa una carpeta de extracción que todavía no exista.
