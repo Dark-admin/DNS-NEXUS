@@ -594,7 +594,7 @@ require_root() {
 # Evita dos instalaciones o dos paneles modificando los mismos ficheros a la
 # vez. `status`, `health` y `security` siguen disponibles mientras tanto.
 acquire_lock() {
-  need flock || return 0
+  need flock || { err "Falta flock. No se permiten cambios sin bloqueo"; exit 1; }
   exec 9>/run/lock/nexo-dns.lock || {
     err "No se pudo crear el bloqueo de ejecución"
     exit 1
@@ -1527,6 +1527,23 @@ prune_unsupported() {
   return 0
 }
 
+# Unbound puede aceptar conexiones antes de completar la primera resolución
+# recursiva con DNSSEC. Cada consulta tiene su propio límite en dns_query.
+dns_wait_ready() {
+  local svc="$1" port="$2" attempts="$3" i delay=1 deadline=$((SECONDS+90))
+  # AdGuard puede seguir cargando filtros después de que systemd indique activo.
+  if [[ "$svc" == "$AGH_SVC" ]]; then attempts=25; fi
+  for ((i=1; i<=attempts; i++)); do
+    systemctl is-active --quiet "$svc" && dns_healthy "$port" && return 0
+    if (( i < attempts )); then
+      if [[ "$svc" == "$AGH_SVC" ]] && (( i <= 4 )); then delay=$i; fi
+      (( SECONDS + delay < deadline )) || return 1
+      sleep "$delay"
+    fi
+  done
+  return 1
+}
+
 apply_unbound() {
   if ! unbound-checkconf >/dev/null 2>&1; then
     err "Configuración inválida:"; unbound-checkconf 2>&1 | sed 's/^/    /'
@@ -1538,9 +1555,7 @@ apply_unbound() {
   else
     systemctl restart unbound || return 1
   fi
-  sleep 3
-  systemctl is-active --quiet unbound || { err "Unbound no arranca"; return 1; }
-  dns_healthy "$UNBOUND_PORT" \
+  dns_wait_ready unbound "$UNBOUND_PORT" 8 \
     || { err "Unbound no resuelve en el puerto $UNBOUND_PORT"; return 1; }
 
   local ad bad
@@ -1627,8 +1642,18 @@ agh_no_client_upstreams() {
   ' "$AGH_YAML"
 }
 
-# El mismo criterio que configure_pihole, traducido al YAML de AdGuard. Devuelve
-# 1 si algo falla, para que quien llame pueda revertir igual que con Pi-hole.
+# AdGuard escribe al parar. La copia previa al stop puede estar desactualizada.
+agh_stop_snapshot() {
+  systemctl stop "$AGH_SVC" || return 1
+  [[ -n "${txn_dir:-}" ]] || return 0
+  if [[ ! -f "$txn_dir/after-wizard.yaml" ]]; then
+    local snapshot="$txn_dir/${AGH_YAML##*/}"
+    cp -p -- "$AGH_YAML" "$txn_dir/port-after-stop.yaml" &&
+      mv -fT -- "$txn_dir/port-after-stop.yaml" "$snapshot" || return 1
+  fi
+  dns_touch_service "$AGH_SVC" "$AGH_YAML"
+}
+
 configure_adguard() {
   detect_adguard; detect_hw
   (( AGH_PRESENT )) || { warn "AdGuard Home no está instalado"; return 1; }
@@ -1662,9 +1687,57 @@ configure_adguard() {
 
   # AdGuard escribe el YAML al parar. Toda edición va después del stop.
   if agh_setup_owned; then agh_stop_setup || return 1; fi
-  systemctl stop "$AGH_SVC" || return 1
+  agh_stop_snapshot || return 1
 
-  local failed=0
+  # Validar y migrar solo una copia con el propio binario instalado.
+  local target work result=0
+  target=$(realpath -e -- "$AGH_YAML") || return 1
+  work=$(mktemp -d) || return 1
+  cp -p -- "$target" "$work/AdGuardHome.yaml" &&
+    AGH_YAML="$work/AdGuardHome.yaml" agh_build_profile "$work" "$cache" "$rl" &&
+    fw_replace_file "$work/AdGuardHome.yaml" "$target" || result=1
+  rm -rf -- "$work"
+  (( result == 0 )) || return 1
+
+  agh_remove_setup || return 1
+  systemctl start "$AGH_SVC" 2>/dev/null || {
+    err "AdGuard Home no se pudo arrancar tras configurarlo"
+    return 1
+  }
+  sleep 3
+  systemctl is-active --quiet "$AGH_SVC" || return 1
+  ok "AdGuard apuntando a Unbound 127.0.0.1:$UNBOUND_PORT"
+  echo "     caché $((cache/1048576)) MB · límite por cliente $rl consultas/s (0 sin límite)"
+}
+
+agh_build_profile() {
+  local failed=0 cache="$2" rl="$3"
+  local -a lan_addresses=()
+  agh_lan_addresses lan_addresses || return 1
+  agh_validate_config "$AGH_YAML" "$1" && agh_has_admin && agh_no_client_upstreams || return 1
+  local web
+  web=$(agh_port http address) || { err "No se reconoce http.address de AdGuard"; return 1; }
+  valid_port "$PIHOLE_PORT" && valid_port "$UNBOUND_PORT" &&
+    [[ "$PIHOLE_PORT" != "$UNBOUND_PORT" && "$web" != "$PIHOLE_PORT" && "$web" != "$UNBOUND_PORT" ]] ||
+    { err "Puertos incompatibles entre DNS, web y Unbound"; return 1; }
+  if [[ "${txn_agh_fresh:-0}" == 1 && "${setup_mode:-1}" == 1 ]]; then
+    agh_set_list dns bind_hosts 127.0.0.1 "${lan_addresses[@]}" || return 1
+    agh_set http address "127.0.0.1:$WEB_PORT" || return 1
+  else
+    local address
+    for address in 127.0.0.1 "${lan_addresses[@]}"; do
+      agh_ensure_bind "$address" || return 1
+    done
+  fi
+  if [[ ${optimize_filter:-0} == 1 || ${txn_agh_fresh:-0} == 1 ]]; then
+    local block=filtering
+    if ! grep -q '^filtering:' "$AGH_YAML"; then
+      [[ -n $(agh_get dns filtering_enabled) ]] || { err "Esquema de filtrado desconocido"; return 1; }
+      block=dns
+    fi
+    agh_set "$block" protection_enabled true && agh_set "$block" filtering_enabled true || return 1
+    if [[ -n $(agh_get dns cache_enabled) ]]; then agh_set dns cache_enabled true || return 1; fi
+  fi
   agh_set_list dns upstream_dns "127.0.0.1:$UNBOUND_PORT" || failed=1
   agh_set dns upstream_dns_file '""' || failed=1
   # Sin bootstrap ni fallback: el upstream es una IP local, no hay nada que
@@ -1694,22 +1767,76 @@ configure_adguard() {
     err "No se pudieron aplicar todos los ajustes de AdGuard Home"
     return 1
   fi
-  agh_validate_config || return 1
+  agh_validate_config "$AGH_YAML" "$1" && agh_has_admin
+}
 
-  agh_remove_setup || return 1
-  systemctl start "$AGH_SVC" 2>/dev/null || {
-    err "AdGuard Home no se pudo arrancar tras configurarlo"
-    return 1
-  }
-  sleep 3
-  systemctl is-active --quiet "$AGH_SVC" || {
-    err "AdGuard Home no quedó activo después de configurarlo"
-    return 1
-  }
-  ok "AdGuard apuntando a Unbound 127.0.0.1:$UNBOUND_PORT"
-  echo "     caché $((cache/1048576)) MB · TTL $min_ttl-86400 · optimista · DNSSEC delegado en Unbound"
-  (( rl == 0 )) && echo "     sin límite por cliente (red doméstica)" \
-                || echo "     límite de $rl consultas/s por cliente (máquina expuesta)"
+# Solo alias RFC1918 de la misma interfaz y subred que la IP seleccionada.
+agh_lan_addresses() {
+  local -n addresses=$1
+  local routes result
+  addresses=()
+  case "$LISTEN_IP" in
+    10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) ;;
+    *) return 0 ;;
+  esac
+  routes=$(ip -o -4 addr show scope global) || return 1
+  result=$(python3 -I -c '
+import ipaddress, sys
+ip = ipaddress.IPv4Address(sys.argv[1])
+rows = [(p[0], ipaddress.IPv4Interface(p[3])) for p in map(str.split, sys.stdin)
+        if len(p) >= 4 and p[2] == "inet"]
+dev, net = next(((d, a.network) for d, a in rows if ip == a.ip), (None, None))
+if not dev:
+    sys.exit("IP LAN ausente de las interfaces locales")
+private = [ipaddress.ip_network(c) for c in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+print(" ".join(str(a.ip) for d, a in rows if d == dev and a.ip in net
+               and any(a.ip in n for n in private)), end="")
+' "$LISTEN_IP" <<<"$routes") || return 1
+  read -r -a addresses <<<"$result" && (( ${#addresses[@]} > 0 ))
+}
+
+dns_verify_lan() {
+  local -a lan=()
+  local addr transport answer
+  agh_lan_addresses lan || return 1
+  for addr in "${lan[@]}"; do
+    for transport in +notcp +tcp; do
+      answer=$(dns_query "$addr" "$PIHOLE_PORT" example.com A "$transport" +ignore) &&
+        [[ $(dns_rcode <<<"$answer") == NOERROR ]] &&
+        dns_answer_has_record A 1 <<<"$answer" ||
+        { err "Falló la consulta $transport a $addr:$PIHOLE_PORT"; return 1; }
+    done
+    ok "DNS UDP y TCP en $addr:$PIHOLE_PORT"
+  done
+}
+
+agh_ensure_bind() {
+  # Conservar interfaces, orden y comentarios. Nunca ampliar a 0.0.0.0.
+  local inline hosts host
+  inline=$(agh_get dns bind_hosts) || return 1
+  if [[ -n "$inline" ]]; then
+    [[ "$inline" == \[*\] ]] || return 1
+    hosts=${inline:1:${#inline}-2}
+    hosts=${hosts//,/$'\n'}
+  else
+    hosts=$(agh_block_list dns bind_hosts) || return 1
+  fi
+  [[ -n "$hosts" ]] || { err "No se reconoce dns.bind_hosts"; return 1; }
+  while IFS= read -r host; do
+    host=$(agh_scalar "${host%%#*}")
+    case "$host" in "$1"|0.0.0.0) return 0 ;; esac
+  done <<<"$hosts"
+  if [[ -n "$inline" ]]; then
+    agh_set dns bind_hosts "[$1, ${inline:1}"
+  else
+    # Insertar con el mismo nivel de sangría del primer elemento.
+    local line
+    line=$(awk '/^[_a-zA-Z]/ { dns=($0 ~ /^dns:/); found=0 }
+      dns && /^  bind_hosts:/ { found=1; next }
+      found && /^  (  )?- / { print NR; exit }
+      found && /^  [a-z]/ { exit }' "$AGH_YAML")
+    [[ -n "$line" ]] && sed -i "${line}s/^\( *- \)/\1${1}\n\1/" "$AGH_YAML"
+  fi
 }
 
 # Punto único: quien llame no necesita saber qué motor hay debajo.
@@ -1723,13 +1850,21 @@ configure_engine() {
 stop_engine_svc() {
   local svc="$1"
   systemctl cat "$svc" >/dev/null 2>&1 || return 0
-  systemctl stop "$svc" && systemctl disable "$svc" >/dev/null 2>&1
+  if [[ "$svc" == "$AGH_SVC" && -f "$AGH_YAML" ]]; then
+    agh_stop_snapshot || return 1
+  else
+    systemctl stop "$svc" || return 1
+  fi
+  systemctl disable "$svc" >/dev/null 2>&1
 }
 
 # El subproceso aísla las variables de configuración. El menú las vuelve a
 # leer del disco después de cada operación.
 dns_transaction() (
   local services="$1" action="$2"; shift 2
+  local txn_filter_port="$PIHOLE_PORT" txn_filter_ip="$LISTEN_IP" txn_filter_svc
+  local txn_unbound_port="$UNBOUND_PORT"
+  txn_filter_svc=$(engine_svc)
   local txn_dir txn_fw=0 txn_fw_changed=0 txn_conf_changed=0 txn_keep_new=0 txn_agh_setup=0 txn_agh_fresh=0
   local txn_resolved=0 resolved_dropin=/etc/systemd/resolved.conf.d/no-stub.conf
   local resolver_conf=/etc/resolv.conf svc
@@ -1859,6 +1994,19 @@ dns_rollback() {
       systemctl start "$svc" || failed=1
     fi
   done
+  if (( ! failed )) && [[ -v txn_services[unbound] && ${txn_active[unbound]:-0} == 1 ]]; then
+    if ! dns_wait_ready unbound "$txn_unbound_port" 8; then
+      err "No se confirmó Unbound en el puerto anterior $txn_unbound_port"
+      failed=1
+    fi
+  fi
+  # Un servicio de tipo simple puede estar activo antes de abrir sus sockets.
+  if (( ! failed )) && [[ -v txn_services[$txn_filter_svc] && ${txn_active[$txn_filter_svc]:-0} == 1 ]]; then
+    local PIHOLE_PORT="$txn_filter_port" LISTEN_IP="$txn_filter_ip"
+    dns_wait_ready "$txn_filter_svc" "$PIHOLE_PORT" 5 || failed=1
+    if (( ! failed )); then dns_verify_lan || failed=1; fi
+    if (( failed )); then err "No se confirmó el DNS anterior en el puerto $PIHOLE_PORT"; fi
+  fi
   if (( failed )); then
     err "Reversión incompleta. Revisa los servicios y la copia en $txn_dir"
   else
@@ -1873,7 +2021,9 @@ dns_touch_service() {
 
 dns_touch_engine() {
   if [[ "$ENGINE" == adguard ]]; then
-    dns_touch_service "$AGH_SVC" "$AGH_YAML"
+    dns_touch_service "$AGH_SVC"
+    # Si estaba activo, la copia restaurable se registra tras agh_stop_snapshot.
+    if (( ! txn_active[$AGH_SVC] )); then txn_files[$AGH_YAML]=1; fi
   else
     dns_touch_service pihole-FTL "$PIHOLE_TOML"
   fi
@@ -1901,7 +2051,7 @@ dns_apply_engine() {
 
 dns_verify_engine() {
   local port="$1"
-  if ! systemctl is-active --quiet "$(engine_svc)" || ! dns_healthy "$port"; then
+  if ! dns_wait_ready "$(engine_svc)" "$port" 5; then
     err "$(engine_name) no resuelve en el puerto $port"
     return 1
   fi
@@ -1924,7 +2074,11 @@ dns_prepare_engine_firewall() {
   if [[ "$target" == adguard && ! -f "$AGH_YAML" ]]; then
     # Asistente todavía sin configurar: no existe http.address que leer. Se
     # cubren el 3000 y los puertos habituales hasta que termine.
-    FW_PENDING_TCP="3000,80,443,8080,8443"
+    if [[ "${setup_mode:-1}" == 1 ]]; then
+      FW_PENDING_TCP="$WEB_PORT"
+    else
+      FW_PENDING_TCP="3000,80,443,8080,8443"
+    fi
   else
     # Los puertos deben calcularse con el motor DESTINO. Con el anterior, un
     # cambio Pi-hole → AdGuard preparaba el firewall del que se va y dejaba el
@@ -1995,19 +2149,38 @@ install_adguard() {
     ok "AdGuard Home ya está instalado${AGH_VER:+ ($AGH_VER)}"
     pause; return 0
   fi
-  echo
-  echo "  Se instala en ${BLD}$AGH_DIR${NC} con su propio servicio systemd."
-  echo "  No hay paquete .deb: es un binario Go con instalador oficial."
-  echo
+  if (( ! AGH_READY )) && [[ -e "$AGH_YAML" || -L "$AGH_YAML" ]]; then
+    err "YAML existente sin administrador verificable. Revisa $AGH_YAML. No se sobrescribe."
+    pause; return 1
+  fi
+  if (( ! AGH_PRESENT )); then
+    info "Se instalará AdGuard Home en $AGH_DIR con el instalador oficial."
+  else
+    info "AdGuard Home ya está instalado. Se reutilizará el binario."
+  fi
+  if (( ! AGH_READY )); then
+    info "Falta crear el administrador. El asistente solo escucha en 127.0.0.1:3000."
+    info "1) Crear administrador aquí (terminal, contraseña oculta, panel web local)"
+    info "2) Asistente web local por túnel SSH"
+    info "0) Cancelar"
+    local setup_mode
+    setup_mode=$(ask "Alta [1]:" 1)
+    case "$setup_mode" in
+      1) need python3 || { err "Se requiere Python 3 para el alta en terminal"; pause; return 1; } ;;
+      2) info "Ten preparada otra terminal para el túnel SSH." ;;
+      *) return 0 ;;
+    esac
+    warn "Durante el alta se interrumpe el DNS. DNS $PIHOLE_PORT · web $WEB_PORT."
+  fi
   if (( PH_MAJOR > 0 )); then
     warn "Pi-hole está instalado y solo uno de los dos puede tener el puerto 53."
     warn "Pi-hole NO se desinstala: se para y se deshabilita, y puedes volver"
     warn "a él cuando quieras desde el panel."
     echo
   fi
-  yes_no "¿Continuar?" || { info "Cancelado"; pause; return 0; }
+  yes_no "¿Continuar y activar AdGuard Home con Unbound?" || { info "Cancelado"; pause; return 0; }
   local result=0
-  dns_transaction "pihole-FTL $AGH_SVC" dns_install_adguard || result=$?
+  dns_transaction "unbound pihole-FTL $AGH_SVC" dns_install_adguard || result=$?
   pause
   return "$result"
 }
@@ -2019,8 +2192,58 @@ dns_install_adguard() {
   dns_install_filter || return 1
   dns_activate_engine || return 1
   ok "AdGuard Home listo"
-  echo "  Panel web : http://$LISTEN_IP:$WEB_PORT"
+  agh_panel_address
   echo "  DNS       : $LISTEN_IP:$PIHOLE_PORT → Unbound 127.0.0.1#$UNBOUND_PORT"
+}
+
+agh_panel_address() {
+  local address
+  address=$(agh_get http address) || return 1
+  address=$(agh_scalar "$address")
+  echo "  Panel web : http://${address/0.0.0.0:/$LISTEN_IP:}"
+  if [[ "$address" == 127.0.0.1:* ]]; then
+    info "Desde tu PC: ssh -N -L 127.0.0.1:8300:127.0.0.1:$WEB_PORT usuario@$LISTEN_IP"
+    info "Abre http://127.0.0.1:8300 con el túnel activo."
+  fi
+}
+
+agh_terminal_setup() {
+  # La contraseña solo vive en Python. Sin argv, entorno, proxy ni redirecciones.
+  python3 -I - "$PIHOLE_PORT" "$WEB_PORT" "$AGH_SETUP_SVC" <<'PY'
+import getpass, http.client, json, re, subprocess, sys, warnings
+
+warnings.simplefilter("error", getpass.GetPassWarning)
+try:
+    print("Usuario administrador: ", end="", flush=True)
+    with open("/dev/tty", encoding="utf-8") as tty:
+        user = tty.readline().strip()
+    password = getpass.getpass("Contraseña de AdGuard: ")
+    if not user or not password or password != getpass.getpass("Repite la contraseña: "):
+        sys.exit("Faltan datos o las contraseñas no coinciden.")
+    conn = http.client.HTTPConnection("127.0.0.1", 3000, timeout=20)
+    conn.connect()
+    # Verificar el dueño del extremo servidor de ESTA conexión antes del POST.
+    pid = subprocess.check_output(["systemctl", "show", "--property=MainPID", "--value",
+                                   sys.argv[3]], text=True).strip()
+    peer = "127.0.0.1:%d" % conn.sock.getsockname()[1]
+    sockets = subprocess.check_output(["ss", "-tnpH"], text=True)
+    if not pid.isdecimal() or int(pid) <= 0 or not any(
+        row[3:5] == ["127.0.0.1:3000", peer] and re.search(r"pid=" + pid + r"[,)]", line)
+        for line in sockets.splitlines() for row in [line.split()]
+    ):
+        sys.exit("No se pudo autenticar el proceso local de AdGuard.")
+    data = {"username": user, "password": password, "language": "es",
+            "dns": {"ip": "127.0.0.1", "port": int(sys.argv[1])},
+            "web": {"ip": "127.0.0.1", "port": int(sys.argv[2])}}
+    conn.request("POST", "/control/install/configure", json.dumps(data).encode(),
+                 {"Content-Type": "application/json"})
+    status = conn.getresponse().status
+    conn.close()
+    if status != 200:
+        sys.exit("AdGuard rechazó el alta (HTTP %d). Revisa los puertos y la contraseña." % status)
+except (Exception, KeyboardInterrupt):
+    sys.exit("Alta cancelada o fallida. Se requiere una terminal segura y la API local compatible.")
+PY
 }
 
 dns_adguard_wizard() {
@@ -2028,6 +2251,18 @@ dns_adguard_wizard() {
   agh_setup_owned && agh_setup_effective || { err "No está preparada la protección del asistente de AdGuard"; return 1; }
   if [[ -e "$AGH_YAML" || -L "$AGH_YAML" ]]; then
     err "El asistente necesita partir sin $AGH_YAML; no se sobrescribe"
+    return 1
+  fi
+  if [[ "${setup_mode:-1}" == 1 ]]; then
+    local -a initial_lan=()
+    agh_lan_addresses initial_lan && (( ${#initial_lan[@]} )) ||
+      { err "Para el alta automática selecciona una IP privada de la LAN (opción 6)"; return 1; }
+  fi
+  if [[ "$PIHOLE_PORT" == "$UNBOUND_PORT" || "$PIHOLE_PORT" == "$WEB_PORT" ||
+        "$WEB_PORT" == "$UNBOUND_PORT" || "$PIHOLE_PORT" == 3000 ]] ||
+     port_taken_by_other 3000 '^$' || port_taken_by_other "$PIHOLE_PORT" '^$' ||
+     port_taken_by_other "$WEB_PORT" '^$'; then
+    err "Conflicto entre los puertos DNS, Unbound, web o asistente (3000)"
     return 1
   fi
   systemd-run --unit="$AGH_SETUP_SVC" --collect --property=Type=exec \
@@ -2040,15 +2275,20 @@ dns_adguard_wizard() {
     sleep 1
   done
   (( attempt < 10 )) || { err "No se verificó la escucha local del asistente"; return 1; }
-  step "Asistente web de AdGuard"
-  echo "    1) En el servidor, abre http://127.0.0.1:3000"
-  echo "       Desde tu PC, abre primero este túnel (ajusta usuario y servidor):"
-  echo "       ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:3000:127.0.0.1:3000 usuario@$LISTEN_IP"
-  echo "       Después abre http://127.0.0.1:3000 en el navegador de tu PC."
-  echo "    2) Escoge la escucha DNS y el puerto $PIHOLE_PORT"
-  echo "    3) Escoge el puerto web $WEB_PORT y crea tu usuario"
-  echo "    Por seguridad el asistente se detiene solo a los 30 minutos."
-  yes_no "¿Terminaste el asistente y creaste el usuario?" || return 1
+  if [[ "${setup_mode:-1}" == 1 ]]; then
+    step "Crear administrador de AdGuard en esta terminal"
+    agh_terminal_setup || return 1
+  else
+    step "Asistente web de AdGuard"
+    echo "    1) En el servidor, abre http://127.0.0.1:3000"
+    echo "       Desde tu PC, abre primero este túnel (ajusta usuario y servidor):"
+    echo "       ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:3000:127.0.0.1:3000 usuario@$LISTEN_IP"
+    echo "       Después abre http://127.0.0.1:3000 en el navegador de tu PC."
+    echo "    2) Escoge la escucha DNS y el puerto $PIHOLE_PORT"
+    echo "    3) Escoge el puerto web $WEB_PORT y crea tu usuario"
+    echo "    Por seguridad el asistente se detiene solo a los 30 minutos."
+    yes_no "¿Terminaste el asistente y creaste el usuario?" || return 1
+  fi
   agh_stop_setup || return 1
   detect_adguard
   if (( ! AGH_READY )); then
@@ -2073,17 +2313,15 @@ switch_engine() {
   echo "  Ahora mismo    : ${BLD}$cur_n${NC}"
   echo "  Se cambiaría a : ${BLD}$tgt_n${NC}"
   echo
+  if [[ "$target" == adguard ]] && (( ! AGH_PRESENT || ! AGH_READY )); then
+    info "Continuamos con la opción 18 para instalar o completar AdGuard Home."
+    install_adguard
+    return $?
+  fi
   if ! engine_installed "$target"; then
     err "$tgt_n no está instalado."
-    if [[ "$target" == adguard ]]; then
-      echo "  Instálalo desde el panel → Instalar AdGuard Home."
-    else
-      echo "  Instálalo con:  ${BLD}sudo bash $0 install${NC}"
-    fi
+    echo "  Instálalo con:  ${BLD}sudo bash $0 install${NC}"
     pause; return 1
-  fi
-  if [[ "$target" == adguard ]] && (( ! AGH_READY )); then
-    err "AdGuard no tiene el asistente terminado"; pause; return 1
   fi
   warn "Los dos comparten el puerto $PIHOLE_PORT, así que el actual se para y se"
   warn "deshabilita. No se desinstala nada y se puede volver cuando quieras."
@@ -2091,7 +2329,7 @@ switch_engine() {
   yes_no "¿Cambiar a $tgt_n?" || return 0
 
   local result=0
-  dns_transaction "pihole-FTL $AGH_SVC" dns_switch_engine "$target" || result=$?
+  dns_transaction "unbound pihole-FTL $AGH_SVC" dns_switch_engine "$target" || result=$?
   pause
   return "$result"
 }
@@ -2112,13 +2350,29 @@ dns_switch_engine() {
 }
 
 dns_activate_engine() {
+  if [[ $(systemctl is-enabled unbound 2>/dev/null) != enabled ]]; then
+    dns_touch_service unbound
+    systemctl enable unbound && [[ $(systemctl is-enabled unbound) == enabled ]] || return 1
+  fi
+  if ! systemctl is-active --quiet unbound; then
+    dns_touch_service unbound
+    systemctl start unbound || return 1
+  fi
   # Pi-hole necesita fijar dns.port antes de que configure_engine lo reinicie.
   dns_touch_engine
   if [[ "$ENGINE" == pihole ]]; then ph_set dns.port "$PIHOLE_PORT" || return 1; fi
   dns_apply_engine || return 1
   dns_read_engine_web_port || return 1
-  systemctl enable "$(engine_svc)" || return 1
-  dns_finish_firewall && dns_save_conf
+  local active other=pihole-FTL
+  active=$(engine_svc)
+  [[ "$ENGINE" == adguard ]] || other="$AGH_SVC"
+  systemctl enable "$active" && [[ $(systemctl is-enabled "$active") == enabled ]] || return 1
+  if systemctl is-active --quiet "$other" || [[ $(systemctl is-enabled "$other" 2>/dev/null) == enabled ]]; then
+    err "El motor anterior sigue activo o habilitado: $other"
+    return 1
+  fi
+  dns_healthy "$UNBOUND_PORT" || { err "Unbound no resuelve en $UNBOUND_PORT"; return 1; }
+  dns_finish_firewall && dns_verify_lan && dns_save_conf
 }
 
 apply_sysctl_dns() {
@@ -2271,7 +2525,7 @@ dns_install() {
   systemctl enable unbound && dns_activate_engine || return 1
   ok "Instalación terminada"
   if [[ "$ENGINE" == adguard ]]; then
-    echo "  Panel web : http://$LISTEN_IP:$WEB_PORT"
+    agh_panel_address
   else
     echo "  Panel web : http://$LISTEN_IP:$WEB_PORT/admin"
   fi
@@ -2281,10 +2535,6 @@ dns_install() {
 dns_install_filter() {
   local other_svc=pihole-FTL
   if [[ "$ENGINE" == pihole ]]; then other_svc="$AGH_SVC"; fi
-  if systemctl cat "$other_svc" >/dev/null 2>&1; then
-    dns_touch_service "$other_svc"
-    stop_engine_svc "$other_svc" || return 1
-  fi
   txn_keep_new=1
   if [[ "$ENGINE" == adguard ]]; then
     dns_touch_engine
@@ -2298,6 +2548,14 @@ dns_install_filter() {
       detect_adguard
     fi
     (( AGH_PRESENT )) || { err "No aparece el binario de AdGuard Home"; return 1; }
+  fi
+  # El instalador necesita resolver nombres. Mantener el DNS anterior hasta
+  # tener el binario, con la unidad nueva bloqueada por el drop-in.
+  if systemctl cat "$other_svc" >/dev/null 2>&1; then
+    dns_touch_service "$other_svc"
+    stop_engine_svc "$other_svc" || return 1
+  fi
+  if [[ "$ENGINE" == adguard ]]; then
     dns_adguard_wizard
   else
     if ! need pihole; then
@@ -2356,7 +2614,7 @@ dns_change_unbound() {
 engine_set_dns_port() {
   local p="$1"
   if [[ "$ENGINE" == adguard ]]; then
-    systemctl stop "$AGH_SVC" || return 1
+    agh_stop_snapshot || return 1
     agh_set dns port "$p" && agh_validate_config || return 1
     systemctl start "$AGH_SVC" 2>/dev/null || return 1
   else
@@ -2426,6 +2684,7 @@ dns_change_web_port() {
   dns_prepare_firewall_port "$np" tcp || return 1
   dns_touch_engine
   if [[ "$ENGINE" == adguard ]]; then
+    agh_stop_snapshot || return 1
     cur=$(agh_get http address) || return 1
     cur=$(agh_scalar "$cur")
     if [[ "$cur" != *:* ]] || ! valid_port "${cur##*:}"; then
@@ -2433,7 +2692,7 @@ dns_change_web_port() {
       return 1
     fi
     new="${cur%:*}:$np"
-    systemctl stop "$svc" && agh_set http address "\"$new\"" && \
+    agh_set http address "\"$new\"" && \
       agh_validate_config && systemctl start "$svc" || return 1
   else
     cur=$(ph_get webserver.port) || return 1
@@ -2918,13 +3177,20 @@ EOF
 }
 
 # ═══════════════════════════════════════════════════════ LISTAS DE BLOQUEO ═════
-# Las mismas listas para los dos motores: el formato hosts/adblock lo entienden
-# por igual gravity (Pi-hole) y filters (AdGuard).
+# Paquete original compartido. Las alternativas Adblock se eligen una por una.
 LISTAS_RECOMENDADAS=(
   "https://big.oisd.nl/|OISD Big - equilibrada, pocos falsos positivos"
   "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/multi.txt|HaGeZi Multi - muy buena calidad"
   "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/tif.txt|HaGeZi Threat Intelligence - malware y phishing"
   "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt|AdGuard DNS filter"
+)
+
+LISTAS_OPCIONALES=(
+  "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt|HaGeZi Light - anuncios y rastreo, alternativa ligera a Multi"
+  "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/fake.txt|HaGeZi Fake - tiendas falsas y estafas"
+  "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/native.lgwebos.txt|HaGeZi LG webOS - telemetría del televisor"
+  "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/gambling.txt|HaGeZi Gambling - apuestas (lista grande)"
+  "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/nsfw.txt|HaGeZi NSFW - contenido adulto"
 )
 
 # Añade una lista al bloque `filters:` del YAML de AdGuard. El id solo tiene
@@ -2986,6 +3252,25 @@ agh_add_filter() {   # $1 copia del YAML · $2 url · $3 nombre
   return 1
 }
 
+choose_blocklists() {
+  local -n choices=$2
+  choices=("${LISTAS_RECOMENDADAS[@]}")
+  if [[ "$1" == 3 ]]; then
+    local i pick
+    choices+=("${LISTAS_OPCIONALES[@]}")
+    for i in "${!choices[@]}"; do
+      printf '    %d) %s\n' "$((i+1))" "${choices[i]##*|}"
+    done
+    info "Las generales se solapan. Prueba una cada vez para identificar falsos positivos."
+    info "Los filtros temáticos pueden afectar a toda la red y pueden bloquear servicios legítimos."
+    pick=$(ask "Número de lista (0 para volver):")
+    [[ "$pick" =~ ^[1-9][0-9]?$ ]] && (( pick <= ${#choices[@]} )) || return 1
+    choices=("${choices[pick-1]}")
+    echo "  ${choices[0]%%|*}"
+    yes_no "¿Añadir ${choices[0]##*|}?" || return 1
+  fi
+}
+
 dns_add_adguard_lists() {
   local target staged snapshot validation_dir entry url name result
   local -a added_names=()
@@ -2996,7 +3281,7 @@ dns_add_adguard_lists() {
   # AdGuard puede escribir ajustes al detenerse. Conserva esa versión.
   snapshot="$txn_dir/${AGH_YAML##*/}"
   cp -p -- "$target" "$snapshot" && cp -p -- "$snapshot" "$staged" || return 1
-  for entry in "${LISTAS_RECOMENDADAS[@]}"; do
+  for entry in "$@"; do
     url="${entry%%|*}"; name="${entry##*|}"
     result=0
     agh_add_filter "$staged" "$url" "$name" || result=$?
@@ -3051,13 +3336,16 @@ manage_lists_adguard() {
   ' \
     "$AGH_YAML" 2>/dev/null || true
   echo
-  echo "    1) Añadir listas recomendadas"
+  echo "    1) Añadir paquete original (OISD Big, Multi, Threat Intelligence y AdGuard DNS)"
   echo "    2) Recargar listas (reinicia AdGuard)"
+  echo "    3) Elegir una lista del catálogo"
   echo "    0) Volver"
   local o; o=$(ask "Opción:")
   case "$o" in
-    1)
-      dns_transaction "$AGH_SVC" dns_add_adguard_lists || {
+    1|3)
+      local -a selected
+      choose_blocklists "$o" selected || return 0
+      dns_transaction "$AGH_SVC" dns_add_adguard_lists "${selected[@]}" || {
         err "No se pudieron aplicar las listas de AdGuard"
         return 1
       }
@@ -3087,7 +3375,11 @@ manage_lists() {
     manage_lists_adguard || result=$?
     pause; return "$result"
   fi
-  local db=/etc/pihole/gravity.db n
+  manage_lists_pihole /etc/pihole/gravity.db
+}
+
+manage_lists_pihole() {
+  local db="$1" n
   [[ -r "$db" ]] || { err "Pi-hole no está instalado (falta gravity.db)"; pause; return; }
   n=$(pihole-FTL sqlite3 "$db" 'SELECT COUNT(*) FROM gravity;' 2>/dev/null)
   echo "  Dominios bloqueados ahora mismo: ${BLD}${n:-?}${NC}"
@@ -3095,14 +3387,17 @@ manage_lists() {
   pihole-FTL sqlite3 "$db" \
     "SELECT '  ' || CASE enabled WHEN 1 THEN '[on] ' ELSE '[off]' END || ' ' || COALESCE(NULLIF(comment,''),address) FROM adlist;" 2>/dev/null
   echo
-  echo "    1) Añadir listas recomendadas"
+  echo "    1) Añadir paquete original (OISD Big, Multi, Threat Intelligence y AdGuard DNS)"
   echo "    2) Actualizar gravity ahora"
+  echo "    3) Elegir una lista del catálogo"
   echo "    0) Volver"
   local o; o=$(ask "Opción:")
   case "$o" in
-    1)
+    1|3)
       local e a c added=0 rc
-      for e in "${LISTAS_RECOMENDADAS[@]}"; do
+      local -a selected
+      choose_blocklists "$o" selected || return 0
+      for e in "${selected[@]}"; do
         a="${e%%|*}"; c="${e##*|}"
         rc=0
         # changes() distingue una inserción de una URL duplicada.
@@ -3700,8 +3995,18 @@ pihole_perf_diagnostic() (
 do_optimize() {
   local ENAME result=0; ENAME=$(engine_name)
   clear_screen; step "Reoptimizar Unbound + $ENAME"
-  detect_os; detect_hw; detect_engine
+  detect_os; detect_hw; detect_platform; detect_engine
   ENAME=$(engine_name)
+  if [[ "$ENGINE" == adguard ]]; then
+    if (( ! AGH_READY )); then install_adguard; return $?; fi
+    if ! systemctl is-active --quiet "$AGH_SVC" || systemctl is-active --quiet pihole-FTL; then
+      err "Revisa el motor activo antes de reoptimizar. Usa la opción 17 para cambiarlo."
+      pause; return 1
+    fi
+    info "AdGuard ${AGH_VER:-local} · DNS $PIHOLE_PORT · web $WEB_PORT · se conservan las interfaces."
+    info "Se activarán caché, protección y filtrado por listas. Se añade escucha local si falta."
+    warn "Unbound sustituye los upstreams, bootstrap, fallback y PTR externos."
+  fi
   echo "  Se dimensiona para: $MODEL · ${RAM_MB} MB · $CORES núcleos"
   echo "  → Unbound: num-threads=$THREADS · msg-cache=$MSG · rrset-cache=$RRSET"
   echo "  → Filtro : $(engine_color)${ENAME}${NC} apuntando a 127.0.0.1#$UNBOUND_PORT"
@@ -3718,10 +4023,14 @@ do_optimize() {
 }
 
 dns_optimize() {
+  local optimize_filter=1
   local svc; svc=$(engine_svc)
   dns_touch_service unbound "$UNBOUND_CONF"
-  write_unbound_conf && apply_unbound optimize && dns_apply_engine &&
-    dns_restore_activity "$svc" unbound && dns_save_conf
+  write_unbound_conf && apply_unbound optimize && dns_apply_engine || return 1
+  if [[ "$ENGINE" == adguard ]]; then
+    dns_verify_lan && agh_port http address >/dev/null && dns_read_engine_web_port || return 1
+  fi
+  dns_restore_activity "$svc" unbound && dns_save_conf
 }
 
 dns_restore_engine_backup() {
@@ -4739,7 +5048,7 @@ panel() {
     # se mueven de donde ya estaban documentados. La sección va en índigo porque
     # ESTADO ya usa verde y el de AdGuard no se distinguiría de él.
     sec "$I_CFG" "$UBN" "MOTOR"
-    menu_items "$(mi 17 "Cambiar a $EOTHER")" "$(mi 18 'Instalar AdGuard Home')"
+    menu_items "$(mi 17 "Cambiar a $EOTHER")" "$(mi 18 'Alta de AdGuard Home')"
     bsep
     menu_items "$(mi 0 'Salir')"
     brow "${MUT}Selecciona una opción y pulsa Enter${NC}"
