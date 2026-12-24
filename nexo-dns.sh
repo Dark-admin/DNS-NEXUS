@@ -1659,7 +1659,7 @@ configure_adguard() {
   (( AGH_PRESENT )) || { warn "AdGuard Home no está instalado"; return 1; }
   if (( ! AGH_READY )); then
     warn "AdGuard está instalado pero sin pasar el asistente web."
-    warn "Usa «Instalar AdGuard Home» en Nexo DNS para continuar con el asistente local."
+    warn "Usa «Alta de AdGuard Home» en Nexo DNS para continuar con el asistente local."
     return 1
   fi
   if ! agh_no_client_upstreams; then
@@ -2142,16 +2142,38 @@ fetch_and_run_installer() {   # $1 URL · $2 palabra esperada · $3... argumento
   rm -f "$f"
 }
 
+agh_choose_setup() {
+  # El modo local del llamador se usa también al preparar el firewall.
+  local preferred=2
+  local -a lan=()
+  if [[ -e "$AGH_YAML" || -L "$AGH_YAML" ]]; then
+    err "YAML existente sin administrador verificable. Revisa $AGH_YAML. No se sobrescribe."
+    pause; return 1
+  fi
+  info "Falta crear el administrador. El asistente solo escucha en 127.0.0.1:3000."
+  if need python3 && agh_lan_addresses lan && (( ${#lan[@]} )); then
+    preferred=1
+    info "1) Crear administrador aquí (terminal, contraseña oculta, panel web local)"
+  else
+    info "El alta por terminal requiere Python 3 y una IPv4 privada local."
+  fi
+  info "2) Asistente web local por túnel SSH"
+  info "0) Cancelar"
+  setup_mode=$(ask "Alta [$preferred]:" "$preferred")
+  case "$setup_mode" in
+    1) [[ "$preferred" == 1 ]] || { err "Alta por terminal no disponible"; pause; return 1; } ;;
+    2) info "Ten preparada otra terminal para el túnel SSH." ;;
+    *) setup_mode=0 ;;
+  esac
+}
+
 install_adguard() {
+  local setup_mode=1
   clear_screen; step "Instalar AdGuard Home"
   detect_adguard; detect_pihole
   if (( AGH_PRESENT && AGH_READY )) && ! agh_setup_owned; then
     ok "AdGuard Home ya está instalado${AGH_VER:+ ($AGH_VER)}"
     pause; return 0
-  fi
-  if (( ! AGH_READY )) && [[ -e "$AGH_YAML" || -L "$AGH_YAML" ]]; then
-    err "YAML existente sin administrador verificable. Revisa $AGH_YAML. No se sobrescribe."
-    pause; return 1
   fi
   if (( ! AGH_PRESENT )); then
     info "Se instalará AdGuard Home en $AGH_DIR con el instalador oficial."
@@ -2159,17 +2181,8 @@ install_adguard() {
     info "AdGuard Home ya está instalado. Se reutilizará el binario."
   fi
   if (( ! AGH_READY )); then
-    info "Falta crear el administrador. El asistente solo escucha en 127.0.0.1:3000."
-    info "1) Crear administrador aquí (terminal, contraseña oculta, panel web local)"
-    info "2) Asistente web local por túnel SSH"
-    info "0) Cancelar"
-    local setup_mode
-    setup_mode=$(ask "Alta [1]:" 1)
-    case "$setup_mode" in
-      1) need python3 || { err "Se requiere Python 3 para el alta en terminal"; pause; return 1; } ;;
-      2) info "Ten preparada otra terminal para el túnel SSH." ;;
-      *) return 0 ;;
-    esac
+    agh_choose_setup || return 1
+    [[ "$setup_mode" != 0 ]] || return 0
     warn "Durante el alta se interrumpe el DNS. DNS $PIHOLE_PORT · web $WEB_PORT."
   fi
   if (( PH_MAJOR > 0 )); then
@@ -2446,13 +2459,17 @@ do_install() {
   echo "    ${NUM}1${NC}) ${PH}Pi-hole${NC}       — más listas, panel clásico, gravity"
   echo "    ${NUM}2${NC}) ${AG}AdGuard Home${NC}  — DNS cifrado propio, reglas por cliente"
   echo
-  local pick def=1 target
+  local pick def=1 target setup_mode=1
   [[ "$ENGINE" == adguard ]] && def=2
   pick=$(ask "Opción [1-2]:" "$def")
   case "$pick" in
     2) target=adguard ;;
     *) target=pihole ;;
   esac
+  if [[ "$target" == adguard ]] && (( ! AGH_READY )); then
+    agh_choose_setup || return 1
+    [[ "$setup_mode" != 0 ]] || return 0
+  fi
   local ENAME ECOLOR
   ENAME=$(ENGINE="$target" engine_name); ECOLOR=$(ENGINE="$target" engine_color)
 

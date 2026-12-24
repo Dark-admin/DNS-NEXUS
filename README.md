@@ -39,9 +39,13 @@ del mismo commit. Desde esa carpeta, inicia el instalador interactivo.
 sudo bash nexo-dns.sh install
 ```
 
-Elige el filtro y confirma la IP y los puertos. Si eliges **AdGuard Home**,
-completa el asistente en `http://127.0.0.1:3000` y vuelve a la terminal.
-Para abrirlo desde otro equipo, ejecuta allí este túnel con tu usuario y servidor.
+Elige el filtro y confirma la IP y los puertos. Si **AdGuard Home** necesita
+un administrador, puedes crearlo en la terminal con contraseña oculta (1)
+o usar el asistente web local (2). El alta en terminal requiere Python 3
+y una IPv4 privada local. Sin ella se ofrece el asistente web.
+
+Para la opción 2, abre `http://127.0.0.1:3000` y vuelve a la terminal al
+terminar. Desde otro equipo, abre primero este túnel con tu usuario y servidor.
 
 ```bash
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:3000:127.0.0.1:3000 usuario@servidor

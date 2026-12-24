@@ -751,6 +751,28 @@ dns_transaction unbound break_resolver
         self.assertIn("Reversión incompleta", result.stdout)
         self.assertNotIn("Se restauró el estado anterior", result.stdout)
 
+    def test_full_install_selects_setup_before_changing_services(self):
+        result = self.shell(r'''
+rm "$AGH_YAML"
+AGH_READY=0; AGH_PRESENT=0
+ask() { case "$1" in Opción*) echo 2 ;; Alta*) echo "${choice:-$2}" ;; esac; }
+dns_transaction() {
+  echo "$2 $3 ${setup_mode:-missing}" >> "$TEST_DIR/modes"
+  return 91
+}
+do_install || [[ $? == 91 ]] || exit 92
+LISTEN_IP=10.1.2.3
+ip() { echo "2: eth0 inet 10.1.2.3/24"; }
+do_install || [[ $? == 91 ]] || exit 93
+choice=2
+do_install || [[ $? == 91 ]] || exit 94
+choice=0
+do_install
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.path / "modes").read_text().splitlines(),
+                         ["dns_install adguard 2", "dns_install adguard 1", "dns_install adguard 2"])
+
     def test_failed_full_install_restores_prior_services_and_configuration(self):
         result = self.shell(r'''
 ask() { echo 2; }
