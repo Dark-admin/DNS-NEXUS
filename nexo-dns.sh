@@ -12,6 +12,7 @@
 #     sudo bash nexo-dns.sh               → panel desde esta copia
 #     sudo bash nexo-dns.sh install      → instalación completa
 #     sudo bash nexo-dns.sh install-menu → instalar o actualizar solo el acceso
+#     sudo menu upgrade status           → consultar una actualización protegida
 #     sudo bash nexo-dns.sh status [--json] → estado
 #     sudo bash nexo-dns.sh health       → chequeo con pruebas reales
 #     sudo bash nexo-dns.sh audit [--json]  → auditoría de seguridad sin cambios
@@ -5105,6 +5106,16 @@ panel() {
 COMMAND="${1:-panel}"
 diagnostic_json=0
 case "$COMMAND" in
+  upgrade)
+    require_root "$@"
+    shift
+    if [[ ! -x /usr/local/sbin/nexo-upgrade ]]; then
+      err "Primero instala la protección desde una copia revisada. Consulta docs/actualizacion.md"
+      exit 1
+    fi
+    # El gestor toma el bloqueo de Nexo y el de la transacción.
+    exec /usr/local/sbin/nexo-upgrade "$@"
+    ;;
   -v|--version) echo "nexo-dns $NEXO_VERSION"; exit 0 ;;
   -h|--help)    sed -n '2,32p' "$0"; exit 0 ;;
   banner)       load_banner_engine || exit 1; splash; exit 0 ;;

@@ -1,5 +1,12 @@
 # Cambios
 
+**Actualización protegida · pendiente de versión**
+
+- El comando opcional `menu upgrade` protege el menú, el panel y sus recursos
+  con reversión local por fallo o vencimiento y recuperación al arrancar.
+- Se admite exportar y restaurar esos archivos con una huella de confianza.
+  La guía incluye el cifrado con age en un segundo equipo.
+
 **Gestión de filtros · cambios pendientes de versión**
 
 - El instalador y el menú permiten crear el administrador de AdGuard Home
