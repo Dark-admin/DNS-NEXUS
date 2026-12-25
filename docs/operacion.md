@@ -22,6 +22,8 @@ cambios posteriores, pero no autentican el origen. Conserva el SHA y las sumas
 con tu respaldo. Instala desde el mismo árbol que verificaste.
 
 Para actualizar, clona en una carpeta nueva y compara tus ajustes locales.
+Para habilitar la [actualización protegida](actualizacion.md) de la aplicación
+completa, sigue esa guía antes de cambiar el menú o el panel.
 Conserva el script anterior y sigue los [pasos de actualización](../README.md#actualizar-desde-un-commit-revisado).
 Si usas el panel, actualiza juntos `dashboard.py` y `assets/` desde el mismo
 commit y reinicia el proceso con tus opciones habituales.

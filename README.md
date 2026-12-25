@@ -94,6 +94,11 @@ Reserva entre 5 y 10 minutos. [Consulta cómo interpretar los resultados](docs/o
 
 ### Actualizar desde un commit revisado
 
+Si ya usas el menú y el panel local como servicio de systemd, consulta la
+[actualización protegida](docs/actualizacion.md). Permite volver a la versión
+anterior si falla el panel, se corta SSH antes de confirmar o se interrumpe el
+arranque. Incluye un procedimiento para guardar una copia cifrada fuera del equipo.
+
 Guarda una copia del menú actual. Desde una copia nueva y verificada, ejecuta
 `sudo bash nexo-dns.sh install-menu` y comprueba el resultado con
 `sudo /usr/local/bin/menu audit`. Este paso actualiza los accesos del menú.
