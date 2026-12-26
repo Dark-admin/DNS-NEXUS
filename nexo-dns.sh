@@ -20,7 +20,7 @@
 #     sudo bash nexo-dns.sh optimize     → reaplica la optimización
 #     bash nexo-dns.sh bench --json      → mide latencia del filtro y Unbound
 #     sudo bash nexo-dns.sh security     → qué hay expuesto a internet
-#     sudo bash nexo-dns.sh firewall     → cierra el DNS al mundo
+#     sudo menu firewall [--timeout 180] → probar y confirmar el cortafuegos
 #     sudo bash nexo-dns.sh engine       → cambia entre Pi-hole y AdGuard Home
 #     sudo bash nexo-dns.sh banner       → portada
 #
@@ -602,6 +602,10 @@ acquire_lock() {
   }
   if ! flock -n 9; then
     err "Ya hay otra instancia de nexo-dns realizando cambios"
+    exit 1
+  fi
+  if [[ -L "$FW_GUARD" || -e "$FW_GUARD" ]]; then
+    err "Hay una recuperación del cortafuegos pendiente. Revisa $FW_GUARD y nexo-fw-*.timer"
     exit 1
   fi
 }
@@ -4313,6 +4317,8 @@ FW_NFTABLES_LOAD=/etc/nexo-dns-nftables.conf
 FW_NFTABLES_DROPIN=/etc/systemd/system/nftables.service.d/90-nexo-dns.conf
 FW_TRUST_CONF=/etc/nexo-dns-trusted.conf
 FW_PENDING_TCP=""; FW_PENDING_UDP=""
+FW_GUARD=/run/nexo-dns-firewall.pending
+FW_SECONDS=180
 
 fw_prepare_port_change() {
   fw_active || return 0
@@ -4728,13 +4734,13 @@ install_firewall() {
   echo "    · IPv6 explícita: ${FW_V6:-ninguna}"
   echo "    · interfaz tailscale0, sujeta a permisos del tailnet"
   echo
-  echo "  ${BLD}El SSH no se toca.${NC} La política de la cadena es ${BLD}accept${NC} y solo"
-  echo "  se descartan esos puertos concretos, así que esto ${BLD}no puede${NC}"
-  echo "  restringir el puerto SSH habitual; no sustituye un firewall general."
+  echo "  La cadena filtra solo los puertos indicados. Comprueba otra sesión SSH,"
+  echo "  las IP de la LAN y Tailscale antes de confirmar. Sin confirmación,"
+  echo "  systemd recuperará las reglas anteriores en $FW_SECONDS segundos."
   echo
   yes_no "¿Aplicar?" || { pause; return; }
   local status
-  install_firewall_quiet || { status=$?; pause; return "$status"; }
+  install_firewall_quiet guarded || { status=$?; pause; return "$status"; }
   echo
   warn "Esto es el cortafuegos DEL SISTEMA. Si tu proveedor tiene además"
   warn "grupos de seguridad (AWS, Azure, GCP...), revísalos también: son"
@@ -4837,6 +4843,104 @@ fw_nftables_compatible() {
     }' <<<"$details"
 }
 
+# El temporizador y la sesión usan el mismo cerrojo breve. El bloqueo general
+# del menú sigue tomado durante la pregunta, pero no impide el retorno local.
+fw_guard_restore() (
+  local dir="$1"
+  exec 8>"$dir/lock" && flock 8 || return 1
+  [[ "$(readlink "$FW_GUARD")" == "$dir" ]] || return 0
+  if [[ -f "$dir/persisting" ]]; then
+    fw_restore_snapshot "$dir" || return 1
+  else
+    nft -f "$dir/rollback.nft" || return 1
+  fi
+  printf 'restored\n' > "$dir/result" && unlink "$FW_GUARD"
+)
+
+# OnBootSec usa CLOCK_MONOTONIC. El vencimiento no se desplaza al recargar
+# systemd ni al ajustar el reloj de pared durante la prueba.
+fw_guard_now() {
+  python3 -I -c 'import time; print(int(time.monotonic()))'
+}
+
+fw_guard_arm() (
+  local dir="$1" unit="$2" deadline="$3"
+  exec 8>"$dir/lock" && flock 8 || return 1
+  # El recuperador no necesita el menú instalado, la red ni el SSH original.
+  {
+    printf '%s\n' 'set -uo pipefail' 'PATH=/usr/sbin:/usr/bin:/sbin:/bin'
+    printf '%s\n' 'err() { echo "$*" >&2; }'
+    declare -p FW_NFT FW_UNIT FW_NFTABLES_LOAD FW_NFTABLES_DROPIN FW_GUARD
+    declare -f fw_replace_file fw_restore_snapshot fw_guard_restore
+    printf 'fw_guard_restore %q\n' "$dir"
+  } > "$dir/return.sh" || return 1
+  bash -n "$dir/return.sh" &&
+    systemd-run --quiet --unit="$unit" --on-boot="${deadline}s" \
+      --timer-property=AccuracySec=1s --property=Type=oneshot \
+      --property=Restart=on-failure --property=RestartSec=10s \
+      /bin/bash "$dir/return.sh" &&
+    systemctl is-active --quiet "$unit.timer" &&
+    ln -sT "$dir" "$FW_GUARD" || return 1
+  nft -f "$dir/candidate.nft" &&
+    nft -s -nn list table inet nexo_dns > "$dir/applied"
+)
+
+fw_guard_confirm() (
+  local dir="$1" unit="$2" deadline="$3" elapsed
+  exec 8>"$dir/lock" && flock 8 || return 1
+  [[ "$(readlink "$FW_GUARD")" == "$dir" ]] &&
+    systemctl is-active --quiet "$unit.timer" &&
+    nft -s -nn list table inet nexo_dns | cmp -s - "$dir/applied" || return 1
+  elapsed=$(fw_guard_now) || return 1
+  (( elapsed + 5 < deadline )) || return 1
+  touch "$dir/persisting" && fw_persist "$dir" &&
+    dns_healthy "$PIHOLE_PORT" &&
+    nft -s -nn list table inet nexo_dns | cmp -s - "$dir/applied" || return 1
+  elapsed=$(fw_guard_now) || return 1
+  (( elapsed < deadline )) &&
+    printf 'accepted\n' > "$dir/result" && unlink "$FW_GUARD"
+)
+
+fw_guarded_apply() {
+  local dir="$1" unit="nexo-fw-${1##*.}" elapsed deadline answer code status=1
+  code=${dir##*.}
+  elapsed=$(fw_guard_now) || { err "Se requiere Python 3 para comprobar el plazo"; return 1; }
+  deadline=$(( elapsed + FW_SECONDS ))
+  if fw_guard_arm "$dir" "$unit" "$deadline" && dns_healthy "$PIHOLE_PORT" &&
+      elapsed=$(fw_guard_now) && (( elapsed < deadline )); then
+    info "Prueba temporal · $unit.timer · copia $dir"
+    echo "  Verifica DNS desde otro equipo y vuelve a entrar por SSH."
+    echo "  Para conservar las reglas escribe CONFIRMAR $code. Enter revierte."
+    if read -r -t "$((deadline - elapsed))" answer && [[ "$answer" == "CONFIRMAR $code" ]] &&
+        fw_guard_confirm "$dir" "$unit" "$deadline"; then
+      status=0
+    fi
+  fi
+  if (( status )); then
+    fw_guard_restore "$dir" || {
+      err "Retorno pendiente. Revisa journalctl -u $unit.service y $dir"
+      exit 1
+    }
+    err "Prueba sin confirmar. No se conservan las reglas nuevas."
+  fi
+  systemctl stop "$unit.timer" >/dev/null 2>&1 || true
+  return "$status"
+}
+
+fw_persist() {
+  local bk="$1" nftbin
+  nftbin=$(command -v nft) || return 1
+  fw_replace_file "$bk/candidate.nft" "$FW_NFT" &&
+    fw_replace_file "$bk/candidate.service" "$FW_UNIT" &&
+    fw_replace_file "$bk/nftables-load.conf" "$FW_NFTABLES_LOAD" &&
+    fw_replace_file "$bk/nftables-dropin.conf" "$FW_NFTABLES_DROPIN" &&
+    systemctl enable --no-reload nexo-dns-firewall.service &&
+    systemctl daemon-reload && fw_nftables_compatible "$nftbin" managed &&
+    systemctl start nexo-dns-firewall.service &&
+    systemctl is-active --quiet nexo-dns-firewall.service &&
+    systemctl is-enabled --quiet nexo-dns-firewall.service && fw_active
+}
+
 # La generación de reglas, sin preguntas ni pausas. La usa el menú y también el
 # cambio de motor, que tiene que rehacerlas con los puertos del filtro nuevo:
 # el fichero .nft lleva los números escritos dentro, así que si no se regenera
@@ -4930,20 +5034,19 @@ EOF
     return 1
   fi
   install -d -m 755 "$(dirname -- "$FW_NFTABLES_DROPIN")" || return 1
+  if [[ "${1:-}" == guarded ]]; then
+    fw_guarded_apply "$bk" || return 1
+    ok "Reglas confirmadas y persistentes · TCP {$FW_TCP} · UDP {$FW_UDP}"
+    backup_prune firewall "$bk" || warn "No se pudo completar la retención de copias del firewall"
+    return 0
+  fi
   nft -f "$candidate" || { err "No se pudieron cargar; se conserva el estado previo"; return 1; }
   if (( ! prepare )) && ! dns_healthy "$PIHOLE_PORT"; then
     err "El DNS falló: restaurando la tabla previa"
     nft -f "$bk/rollback.nft" || err "RESTAURACIÓN FALLIDA: usa $bk/rollback.nft desde consola"
     return 1
   fi
-  if fw_replace_file "$candidate" "$FW_NFT" &&
-      fw_replace_file "$bk/candidate.service" "$FW_UNIT" &&
-      fw_replace_file "$bk/nftables-load.conf" "$FW_NFTABLES_LOAD" &&
-      fw_replace_file "$bk/nftables-dropin.conf" "$FW_NFTABLES_DROPIN" &&
-      systemctl daemon-reload && fw_nftables_compatible "$nftbin" managed &&
-      systemctl enable --now nexo-dns-firewall.service &&
-      systemctl is-active --quiet nexo-dns-firewall.service &&
-      systemctl is-enabled --quiet nexo-dns-firewall.service && fw_active &&
+  if fw_persist "$bk" &&
       { (( prepare )) || dns_healthy "$PIHOLE_PORT"; }; then
     ok "Reglas cargadas · TCP {$FW_TCP} · UDP {$FW_UDP}"
     if (( prepare )); then info "Puertos protegidos para la transición. Respaldo: $bk"
@@ -4980,7 +5083,7 @@ security_menu() {
     clear_screen; step "Seguridad"
     echo
     echo "    1) Ver exposición a internet"
-    echo "    2) Cerrar el DNS y el panel a internet (cortafuegos)"
+    echo "    2) Probar y confirmar el cortafuegos DNS (retorno automático)"
     echo "    3) Quitar el cortafuegos"
     echo "    4) Auditoría de seguridad (solo lectura)"
     echo "    0) Volver"
@@ -5128,7 +5231,14 @@ case "$COMMAND" in
       else err "Uso: $COMMAND [--json]" >&2; exit 2; fi
     fi
     ;;
-  install|install-menu|health|security|firewall|engine|panel) ;;
+  firewall)
+    if (( $# > 1 )); then
+      if [[ $# == 3 && "$2" == --timeout && "$3" =~ ^[1-9][0-9]{1,2}$ ]] &&
+          (( $3 >= 60 && $3 <= 900 )); then FW_SECONDS="$3"
+      else err "Uso: firewall [--timeout 60..900]"; exit 2; fi
+    fi
+    ;;
+  install|install-menu|health|security|engine|panel) ;;
   *) err "Orden desconocida: $COMMAND"; sed -n '2,32p' "$0"; exit 1 ;;
 esac
 

@@ -1,5 +1,11 @@
 # Cambios
 
+**Cortafuegos · pendiente de versión**
+
+- La opción 10 → 2 y `menu firewall` aplican primero una prueba temporal.
+  Si falta confirmación, systemd restaura la tabla anterior de Nexo.
+  El plazo predeterminado es de 180 segundos.
+
 **Actualización protegida · pendiente de versión**
 
 - El comando opcional `menu upgrade` protege el menú, el panel y sus recursos
