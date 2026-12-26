@@ -103,6 +103,41 @@ revisa los puertos y las redes antes de confirmar. La tabla `nexo_dns` de
 nftables restringe puertos concretos. Mantén una política independiente para
 SSH, otros servicios y las reglas del proveedor.
 
+### Prueba con retorno automático
+
+La opción **10 → 2** y `sudo menu firewall` prueban las reglas en memoria
+durante 180 segundos. Puedes elegir entre 60 y 900 segundos, por ejemplo
+`sudo menu firewall --timeout 300`. Ten acceso a la consola y conserva
+la sesión inicial. La prueba requiere Python 3 y systemd. El plazo se fija
+con el reloj monotónico antes de cargar las reglas y se mantiene durante
+las recargas de systemd. El menú muestra la copia y la unidad.
+
+1. Abre otra conexión SSH. Prueba cada IP del servidor desde la LAN con
+   `dig @IP example.com A +notcp +ignore +tries=1` y
+   `dig @IP example.com A +tcp +tries=1`. Exige NOERROR y una IP pública.
+   Verifica el bloqueo conocido, Pi-hole y Unbound en su puerto local.
+2. Si usas Tailscale, repite por la IP del túnel desde otro nodo autorizado.
+   Comprueba también que una red sin permiso ya no recibe respuestas DNS.
+3. Solo tras verificar todo, escribe **CONFIRMAR** seguido de un espacio y
+   del código que muestra esa sesión. Deja margen para guardar las reglas y
+   verificar el servicio. Enter, un código incorrecto o un error de DNS
+   inician el retorno. Si pierdes la sesión sin confirmar, el temporizador
+   recupera la tabla anterior al vencer. No depende de la conexión SSH.
+
+El menú comprueba el DNS local. La conectividad de los clientes se verifica
+desde esos clientes. El temporizador no vigila la red después de aceptar.
+Hasta la confirmación se conserva en disco la configuración anterior.
+Los cambios de motor conservan su propia transacción independiente.
+
+Si el retorno falla, desde consola revisa `readlink /run/nexo-dns-firewall.pending`,
+`systemctl list-timers --all 'nexo-fw-*'` y el diario de la unidad
+`nexo-fw-CODIGO.service`. La copia privada contiene `rollback.nft` y
+`return.sh`. No borres el marcador ni vacíes el conjunto global de reglas.
+Compara `nft list table inet nexo_dns` con el estado previo y repite las
+pruebas de los clientes antes de iniciar otro cambio.
+
+### Redes de confianza
+
 Por defecto se detectan subredes IPv4 privadas conectadas y se incluye
 el prefijo IPv6 de enlace local `fe80::/10`. Si creas
 `/etc/nexo-dns-trusted.conf`, incluye **todas** las redes IPv4 e IPv6

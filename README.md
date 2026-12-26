@@ -81,7 +81,7 @@ Los diagnósticos `status --json` y `audit --json` requieren Python 3.
 |---|---|
 | Consultar servicios, puertos y muestras DNS | `sudo menu status --json` |
 | Revisar la exposición de los servicios | `sudo menu security` |
-| Revisar y aplicar reglas de red | `sudo menu firewall` |
+| Probar y confirmar reglas con [retorno automático](docs/operacion.md#prueba-con-retorno-automático) | `sudo menu firewall` |
 | Medir la latencia del filtro y de Unbound | `menu bench --json` |
 | Instalar Tailscale | Opción 11 |
 | Restaurar una copia de configuración | Opción 15 |
