@@ -21,7 +21,7 @@ Puedes gestionar el servidor desde la terminal y consultar su estado en un
 
 ## Instalación
 
-La rama `main` prepara **4.8.0**. El número de versión identifica el código
+La rama `main` prepara **4.9.0**. El número de versión identifica el código
 en desarrollo y por sí solo no acredita una publicación oficial.
 
 ```bash

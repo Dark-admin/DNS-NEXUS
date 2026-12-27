@@ -25,7 +25,7 @@ def example():
                            state=("4" if new else "5") * 64,
                            menu=MENU if new else "6" * 64, panel=PANEL if new else "7" * 64,
                            checks=dict.fromkeys(rb.CHECKS, True)))
-    return dict(schema="DNS-NEXUS/v4.8.0/rollback/1", commit=SHA, zip_sha256=ZIP_HASH,
+    return dict(schema="DNS-NEXUS/v4.9.0/rollback/1", commit=SHA, zip_sha256=ZIP_HASH,
                 backup_sha256="8" * 64, phases=phases)
 
 
@@ -35,6 +35,10 @@ class RollbackTests(unittest.TestCase):
 
     def test_good_measurements(self):
         self.check(example())
+
+    def test_rejects_previous_release_schema(self):
+        with self.assertRaises(ValueError):
+            self.check(dict(example(), schema="DNS-NEXUS/v4.8.0/rollback/1"))
 
     def test_missing_or_out_of_order(self):
         for i in range(5):

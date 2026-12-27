@@ -15,7 +15,7 @@ SHA = "a" * 40
 class GateTests(unittest.TestCase):
     def setUp(self):
         self.env = dict(APPROVED_SHA=SHA, GITHUB_SHA=SHA, CI_RUN="42",
-                        GITHUB_REPOSITORY=r.REPO, GITHUB_REF="refs/tags/v4.8.0",
+                        GITHUB_REPOSITORY=r.REPO, GITHUB_REF="refs/tags/v4.9.0",
                         GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF_PROTECTED="true")
         self.ref = {"object": {"type": "commit", "sha": SHA}}
         self.ci = dict(head_sha=SHA, event="push", head_branch="main",
@@ -23,6 +23,15 @@ class GateTests(unittest.TestCase):
         proof = patch.object(draft.rollback, "verify", return_value="c" * 64)
         self.proof = proof.start()
         self.addCleanup(proof.stop)
+
+    def test_workflow_and_menu_match_release(self):
+        root = Path(__file__).resolve().parents[1]
+        workflow = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        menu = (root / "nexo-dns.sh").read_text(encoding="utf-8").splitlines()
+        self.assertIn(f'NEXO_VERSION="{r.TAG[1:]}"', menu)
+        self.assertIn(f"github.ref == 'refs/tags/{r.TAG}' && github.ref_protected", workflow)
+        self.assertIn(f"inputs.confirmation == '{r.TAG}'", workflow)
+        self.assertEqual(draft.rollback.SCHEMA, f"DNS-NEXUS/{r.TAG}/rollback/1")
 
     def test_invalid_proof_blocks_before_github(self):
         self.proof.side_effect = ValueError("evidencia inválida")
@@ -38,7 +47,7 @@ class GateTests(unittest.TestCase):
 
     def test_rejects_pr_wrong_tag_unprotected_tag_and_wrong_commit(self):
         for key, value in (("GITHUB_EVENT_NAME", "pull_request"), ("CI_RUN", "1/2"),
-                           ("GITHUB_REF", "refs/tags/v4.7"), ("GITHUB_REF_PROTECTED", "false"),
+                           ("GITHUB_REF", "refs/tags/v4.8.0"), ("GITHUB_REF_PROTECTED", "false"),
                            ("GITHUB_REPOSITORY", "other/DNS-NEXUS"), ("GITHUB_SHA", "b" * 40),
                            ("APPROVED_SHA", "main")):
             with self.subTest(key=key), patch.object(draft, "api") as api:
@@ -160,7 +169,7 @@ class ReleaseTests(unittest.TestCase):
             hashes.assert_not_called()
             cmd = run.call_args[0][0]
             self.assertEqual(cmd[cmd.index("--certificate-identity") + 1],
-                             "https://github.com/Dark-admin/DNS-NEXUS/.github/workflows/release.yml@refs/tags/v4.8.0")
+                             "https://github.com/Dark-admin/DNS-NEXUS/.github/workflows/release.yml@refs/tags/v4.9.0")
             self.assertEqual(cmd[cmd.index("--certificate-oidc-issuer") + 1],
                              "https://token.actions.githubusercontent.com")
             self.assertEqual(cmd[cmd.index("--certificate-github-workflow-sha") + 1], SHA)
