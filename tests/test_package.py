@@ -10,7 +10,7 @@ from tools import package
 
 class PackageTests(unittest.TestCase):
     commit = "a" * 40
-    root = "DNS-NEXUS-4.8.0"
+    root = "DNS-NEXUS-4.9.0"
 
     def check_zip(self, entries, comment=commit, expected=b"original\n"):
         stream = io.BytesIO()

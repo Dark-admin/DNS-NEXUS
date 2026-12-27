@@ -17,7 +17,7 @@ bash nexo-dns.sh --version
 make check
 ```
 
-Espera `nexo-dns 4.8.0` en este candidato. Las sumas locales permiten detectar
+Espera `nexo-dns 4.9.0` en este candidato. Las sumas locales permiten detectar
 cambios posteriores, pero no autentican el origen. Conserva el SHA y las sumas
 con tu respaldo. Instala desde el mismo árbol que verificaste.
 
@@ -79,9 +79,9 @@ del commit revisado. Usa una carpeta de extracción que todavía no exista.
 (
   set -eu
   sha=SHA_COMPLETO_REVISADO
-  python3 tools/package.py "$sha" --extract prueba-480
-  python3 tools/package.py "$sha" --verify dist/DNS-NEXUS-4.8.0.zip
-  cd prueba-480/DNS-NEXUS-4.8.0
+  python3 tools/package.py "$sha" --extract prueba-490
+  python3 tools/package.py "$sha" --verify dist/DNS-NEXUS-4.9.0.zip
+  cd prueba-490/DNS-NEXUS-4.9.0
   make check
 )
 ```

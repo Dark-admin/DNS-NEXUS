@@ -1,25 +1,32 @@
 # Cambios
 
-**Cortafuegos · pendiente de versión**
+## 4.9.0 — sin publicar
+
+### Cortafuegos
 
 - La opción 10 → 2 y `menu firewall` aplican primero una prueba temporal.
   Si falta confirmación, systemd restaura la tabla anterior de Nexo.
   El plazo predeterminado es de 180 segundos.
 
-**Actualización protegida · pendiente de versión**
+### Actualización protegida
 
 - El comando opcional `menu upgrade` protege el menú, el panel y sus recursos
   con reversión local por fallo o vencimiento y recuperación al arrancar.
 - Se admite exportar y restaurar esos archivos con una huella de confianza.
   La guía incluye el cifrado con age en un segundo equipo.
 
-**Gestión de filtros · cambios pendientes de versión**
+### Gestión de filtros
 
 - El instalador y el menú permiten crear el administrador de AdGuard Home
   por terminal o mediante el asistente local por SSH.
 - El cambio de motor y la reoptimización de AdGuard comprueban el DNS en
   las IPv4 de la LAN. La reversión conserva los ajustes guardados al parar.
 - La opción 8 permite elegir listas adicionales para ambos filtros.
+
+### Verificación de la entrega
+
+- La entrega requiere evidencia de reversión de la versión 4.9.0 vinculada
+  al commit y al ZIP definitivos. Se rechazan los informes de 4.8.0.
 
 ## 4.8.0 — sin publicar
 

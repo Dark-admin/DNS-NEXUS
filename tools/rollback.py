@@ -13,7 +13,7 @@ PHASES = ("before", "updated", "rebooted", "restored", "restored-boot")
 CHECKS = ("services", "menu", "json", "udp", "tcp", "dnssec", "panel", "assets")
 # SubjectPublicKeyInfo DER para Ed25519 con 32 bytes de clave pública.
 ED25519 = bytes.fromhex("302a300506032b6570032100")
-SCHEMA = "DNS-NEXUS/v4.8.0/rollback/1"
+SCHEMA = "DNS-NEXUS/v4.9.0/rollback/1"
 
 
 def digest(data):

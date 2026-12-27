@@ -14,7 +14,7 @@ from tools import package
 
 
 REPO = "Dark-admin/DNS-NEXUS"
-TAG = "v4.8.0"
+TAG = "v4.9.0"
 ISSUER = "https://token.actions.githubusercontent.com"
 IDENTITY = f"https://github.com/{REPO}/.github/workflows/release.yml@refs/tags/{TAG}"
 ZIP = f"DNS-NEXUS-{TAG[1:]}.zip"
