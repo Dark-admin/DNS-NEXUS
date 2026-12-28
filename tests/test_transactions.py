@@ -148,6 +148,141 @@ class TransactionTests(unittest.TestCase):
         return subprocess.run(["bash", "-c", prefix + SETUP + code], cwd=ROOT, env=env,
                               text=True, capture_output=True, timeout=90 if os.name == "nt" else 15)
 
+    def test_failed_state_sync_keeps_pending_marker(self):
+        result = self.shell(r'''
+touch "$TEST_DIR/.pending"
+sync() { [[ $# -gt 0 ]]; }
+backup_finish "$TEST_DIR" && exit 10
+[[ -f "$TEST_DIR/.pending" ]]
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_unbound_same_port_backup_remains_available_without_live_yaml(self):
+        result = self.shell(r'''
+ENGINE=adguard
+UNBOUND_PORT=5335
+touch "$TEST_DIR/AdGuardHome.active"
+dns_healthy() { return 0; }
+dns_verify_lan() { return 0; }
+printf 'server:\n  port: 5335\n# nueva\n' > "$TEST_DIR/new.conf"
+dns_transaction "unbound AdGuardHome" dns_change_unbound 5335 "$TEST_DIR/new.conf" || exit 10
+grep -q nueva "$UNBOUND_CONF" || exit 11
+ask() { if [[ "$1" == Componente* ]]; then echo 2; else echo 1; fi; }
+dns_transaction() { echo "unexpected restore"; }
+backups_menu || :
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('Restaurar Unbound', result.stdout)
+        self.assertNotIn('y ajustes de Nexo', result.stdout)
+        self.assertNotIn('unexpected restore', result.stdout)
+
+    def test_early_interruption_never_restores_live_adguard_snapshot(self):
+        result = self.shell(r'''
+ENGINE=adguard
+touch "$TEST_DIR/AdGuardHome.active" "$TEST_DIR/AdGuardHome.persist-on-stop"
+dns_healthy() { return 0; }
+dns_verify_lan() { return 0; }
+# Simula el corte antes de parar el motor, sin ejecutar la trampa de salida.
+dns_prepare_firewall_port() { trap - EXIT; exit 137; }
+dns_transaction AdGuardHome dns_change_filter_port 5354 && exit 10
+id=$(dns_pending)
+[[ -n "$id" ]] || exit 11
+dns_recover "$id" && exit 12
+[[ ! -e "$TEST_DIR/events" && $(dns_pending) == "$id" ]] || exit 13
+systemctl stop AdGuardHome
+grep -q 'ajustes persistidos' "$AGH_YAML"
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @requires_linux
+    def test_kill_after_stop_never_recovers_stale_adguard_settings(self):
+        result = self.shell(r'''
+ENGINE=adguard
+touch "$TEST_DIR/AdGuardHome.active" "$TEST_DIR/AdGuardHome.persist-on-stop"
+backup_after_stop() { kill -KILL "$BASHPID"; }
+dns_transaction AdGuardHome dns_change_filter_port 5354 && exit 10
+id=$(dns_pending)
+[[ -n "$id" && -f "$BACKUP_ROOT/$id/.capturing" ]] || exit 11
+backup_valid "$BACKUP_ROOT/$id" || exit 12
+dns_recover "$id" && exit 13
+grep -q 'ajustes persistidos' "$AGH_YAML" || exit 14
+[[ $(dns_pending) == "$id" ]] || exit 15
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Copia interrumpida", result.stdout)
+
+    @requires_linux
+    def test_failed_post_stop_copy_leaves_adguard_setting_and_original_port(self):
+        result = self.shell(r'''
+ENGINE=adguard
+touch "$TEST_DIR/AdGuardHome.active" "$TEST_DIR/AdGuardHome.persist-on-stop"
+dns_healthy() { return 0; }
+dns_verify_lan() { return 0; }
+{ cat "$AGH_YAML"; echo '# ajustes persistidos al detener AdGuard'; } > "$TEST_DIR/expected.yaml"
+cp() {
+  if [[ ${@: -2:1} == "$AGH_YAML" && -f "$TEST_DIR/events" ]]; then
+    touch "$TEST_DIR/copy-refused"
+    return 1
+  fi
+  command cp "$@"
+}
+dns_transaction AdGuardHome dns_change_filter_port 5354 && exit 10
+[[ -f "$TEST_DIR/copy-refused" ]] && cmp -s "$TEST_DIR/expected.yaml" "$AGH_YAML" || exit 11
+[[ $(agh_port dns port) == 53 && -z $(dns_pending) ]] || exit 12
+systemctl is-active --quiet AdGuardHome
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Se restauró el estado anterior", result.stdout)
+
+    @requires_linux
+    def test_interrupted_port_change_can_recover_after_sigkill(self):
+        result = self.shell(r'''
+dns_healthy() { return 0; }
+dns_verify_lan() { return 0; }
+dns_change_filter_port() {
+  dns_touch_engine
+  systemctl stop pihole-FTL
+  printf 'bad\n' > "$PIHOLE_TOML"
+  kill -KILL "$BASHPID"
+}
+dns_transaction pihole-FTL dns_change_filter_port 54 && exit 10
+id=$(backup_paths dns)
+[[ -f "$BACKUP_ROOT/$id/.pending" ]] || exit 11
+dns_transaction pihole-FTL true && exit 12
+dns_recover "$id" || exit 13
+[[ $(cat "$PIHOLE_TOML") == pihole-config && ! -e "$BACKUP_ROOT/$id/.pending" ]] || exit 14
+systemctl is-active --quiet pihole-FTL || exit 15
+dns_recover "$id" && exit 16
+exit 0
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @requires_linux
+    def test_tampered_copy_is_rejected_before_restore_menu_touches_services(self):
+        result = self.shell(r'''
+saved=$(backup_now) || exit 1
+printf 'server:\n  port: 5336\n' > "$saved/pi-hole.conf"
+ask() { echo 1; }
+dns_transaction() { echo "unexpected restore"; return 0; }
+backups_menu
+''')
+        self.assertNotIn("unexpected restore", result.stdout)
+        self.assertIn("integridad", result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+
+    @requires_linux
+    def test_truncated_manifest_cannot_be_downgraded_to_legacy(self):
+        result = self.shell(r'''
+saved=$(backup_now) || exit 1
+: > "$saved/.nexo-dns-backup"
+ask() { echo 1; }
+dns_transaction() { echo "unexpected restore"; return 0; }
+backups_menu
+''')
+        self.assertNotIn("unexpected restore", result.stdout)
+        self.assertIn("integridad", result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+
     def test_terminal_setup_local_api_and_process_identity(self):
         script = (ROOT / "nexo-dns.sh").read_text(encoding="utf8")
         code = script.split("agh_terminal_setup() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
@@ -187,7 +322,11 @@ IS_VPS=1
 ph_get() { echo 'unexpected Pi-hole call' >&2; return 1; }
 install_firewall() { echo 'firewall offered'; }
 tailscale() {
-  case "$1" in ip) echo 100.101.102.103 ;; version) echo 1.54.0 ;; esac
+  case "$1" in
+    ip) echo 100.101.102.103 ;;
+    version) echo 1.54.0 ;;
+    debug) echo '{"CorpDNS":false,"AdvertiseRoutes":[]}' ;;
+  esac
 }
 uname() { echo 5.15.0; }
 optimize_tailscale
@@ -197,7 +336,8 @@ optimize_tailscale
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("unexpected Pi-hole call", result.stderr)
         self.assertIn("bind_hosts", result.stdout)
-        self.assertIn("firewall offered", result.stdout)
+        self.assertIn("sudo menu firewall", result.stdout)
+        self.assertNotIn("firewall offered", result.stdout, "La vista previa debe ser de solo lectura")
 
     def test_adguard_list_without_name_shows_url_and_status(self):
         result = self.shell(r'''

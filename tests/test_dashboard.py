@@ -123,11 +123,50 @@ whitelist_filters:
                 mock.patch.object(dashboard, "engine", return_value="pihole"), \
                 mock.patch.object(dashboard, "run", return_value=""), \
                 mock.patch.object(dashboard, "listening_sockets") as sockets:
-            sockets.return_value = [("tcp", "127.0.0.1", p, "") for p in ("53", "5335")]
-            sockets.return_value.append(("udp", "127.0.0.1", "5335", ""))
+            sockets.return_value = [
+                ("tcp", "127.0.0.1", "53", 'users:(("pihole-FTL",pid=12,fd=4))'),
+                ("tcp", "127.0.0.1", "5335", 'users:(("unbound",pid=14,fd=5))'),
+                ("udp", "127.0.0.1", "5335", 'users:(("unbound",pid=14,fd=6))'),
+            ]
             checks = dashboard.verify()
-            self.assertFalse(checks["Puerto 53 (Pi-hole)"])
+            self.assertIs(checks["Puerto 53 (Pi-hole)"], False)
             self.assertTrue(checks["Puerto 5335 (Unbound)"])
+
+    def test_dns_ports_need_the_expected_owner_on_the_ipv4_probe_address(self):
+        for engine, label, owner in (("adguard", "AdGuard", "AdGuardHome"),
+                                     ("pihole", "Pi-hole", "pihole-FTL")):
+            for host, process, expected in (
+                    ("127.0.0.1", owner, True), ("0.0.0.0", owner, True),
+                    ("192.0.2.5", owner, False), ("[::1]", owner, False),
+                    ("127.0.0.1", owner + "-old", False), ("127.0.0.1", "", None)):
+                udp_owner = 'users:(("{}",pid=12,fd=3))'.format(process) if process else ""
+                raw = (
+                    f'tcp LISTEN 0 0 127.0.0.1:5300 *:* users:(("{owner}",pid=12,fd=4))\n'
+                    f'udp UNCONN 0 0 {host}:5300 *:* {udp_owner}\n'
+                    'tcp LISTEN 0 0 127.0.0.1:5355 *:* users:(("unbound",pid=16,fd=5))\n'
+                    'udp UNCONN 0 0 127.0.0.1:5355 *:* users:(("other",pid=18,fd=6))')
+                with self.subTest(engine=engine, host=host, process=process), \
+                        mock.patch.object(dashboard, "run", side_effect=lambda cmd: raw if "ss" in cmd else ""):
+                    checks = dashboard.verify(engine, "5300", "5355")
+                    self.assertIs(checks[f"Puerto 5300 ({label})"], expected)
+                    self.assertIs(checks["Puerto 5355 (Unbound)"], False)
+
+    def test_missing_socket_inventory_is_not_evidence_of_closed_ports(self):
+        with mock.patch.object(dashboard, "run", return_value=""):
+            checks = dashboard.verify("adguard", "53", "5335")
+        self.assertIsNone(checks["Puerto 53 (AdGuard)"])
+        self.assertIsNone(checks["Puerto 5335 (Unbound)"])
+
+    def test_dual_stack_filter_requires_unambiguous_ipv4_ownership(self):
+        owner = 'users:(("pihole-FTL",pid=84,fd=1))'
+        dual = [(proto, "*", "53", owner) for proto in ("tcp", "udp")]
+        ipv4 = [(proto, "0.0.0.0", "53", owner) for proto in ("tcp", "udp")]
+        self.assertIsNone(dashboard.verify_dns_port(dual, "53", "pihole-FTL"))
+        self.assertIs(dashboard.verify_dns_port(dual + ipv4, "53", "pihole-FTL"), True)
+        other = ("udp", "127.0.0.1", "53", 'users:(("other",pid=12,fd=3))')
+        self.assertIsNot(dashboard.verify_dns_port(ipv4 + [other], "53", "pihole-FTL"), True)
+        hidden = ("udp", "127.0.0.1", "53", "")
+        self.assertIsNone(dashboard.verify_dns_port(ipv4 + [hidden], "53", "pihole-FTL"))
 
     def sample_data(self):
         return {

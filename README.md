@@ -21,8 +21,9 @@ Puedes gestionar el servidor desde la terminal y consultar su estado en un
 
 ## Instalación
 
-La rama `main` prepara **4.9.0**. El número de versión identifica el código
-en desarrollo y por sí solo no acredita una publicación oficial.
+Esta revisión indica **4.9.1**. Comprueba el commit y las
+[entregas publicadas](https://github.com/Dark-admin/DNS-NEXUS/releases)
+antes de instalar o actualizar.
 
 ```bash
 git clone https://github.com/Dark-admin/DNS-NEXUS.git
@@ -76,6 +77,12 @@ Si usas el cortafuegos de Nexo, el archivo `/etc/nexo-dns-trusted.conf`
 Abre el menú con `sudo menu` o `sudo menú`. Si el instalador detectó un
 conflicto con otro programa, usa `sudo bash nexo-dns.sh` desde el repositorio.
 Los diagnósticos `status --json` y `audit --json` requieren Python 3.
+En el panel, **6 de 6** corresponde a las verificaciones DNS. Para revisar
+los avisos de cortafuegos y SSH, usa **Consultar auditoría** o `sudo menu audit`.
+Consulta el [alcance de la auditoría del panel](docs/decisions/003-auditoria-del-panel.md).
+Para probar los cambios en Linux, revisa la [administración segura y recuperación](docs/recuperacion-dns.md),
+el [panel de solo lectura](docs/panel-aislado.md), los [cambios de red](docs/cambios-red.md)
+y la [verificación de los instaladores](docs/integridad-instaladores.md).
 
 | Tarea | Comando u opción |
 |---|---|
@@ -85,6 +92,7 @@ Los diagnósticos `status --json` y `audit --json` requieren Python 3.
 | Medir la latencia del filtro y de Unbound | `menu bench --json` |
 | Instalar Tailscale | Opción 11 |
 | Restaurar una copia de configuración | Opción 15 |
+| Revisar y recuperar una transacción DNS interrumpida | `sudo menu recover ID` |
 | Cambiar de filtro | Opción 17 |
 
 ### Diagnosticar el rendimiento de Pi-hole

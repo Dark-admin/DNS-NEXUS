@@ -8,6 +8,7 @@ descartó.
 |---|---|
 | [Confianza del firewall](confianza-del-firewall.md) | Redes de confianza, deriva de subred y política de `nftables` |
 | [Diagnóstico de rendimiento](diagnostico-de-rendimiento.md) | Ventana de `perf` y evidencia mínima para recomendar cambios |
+| [Auditoría del panel](003-auditoria-del-panel.md) | Separación del estado DNS y los avisos de seguridad |
 
 ## Cuándo escribir una
 

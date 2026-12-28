@@ -1,0 +1,28 @@
+[Unit]
+Description=Recolector local de Nexo DNS
+After=network.target
+
+[Service]
+Type=oneshot
+User=root
+Group=nexo-panel
+RuntimeDirectory=nexo-panel
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/bin/python3 -I /usr/local/lib/nexo-panel/dashboard.py --collect-snapshot /run/nexo-panel/status.json
+TimeoutStartSec=45s
+Nice=10
+UMask=0027
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=localhost

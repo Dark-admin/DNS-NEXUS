@@ -16,6 +16,7 @@
 #     sudo bash nexo-dns.sh status [--json] → estado
 #     sudo bash nexo-dns.sh health       → chequeo con pruebas reales
 #     sudo bash nexo-dns.sh audit [--json]  → auditoría de seguridad sin cambios
+#     sudo menu recover ID               → revisar y recuperar un cambio interrumpido
 #     sudo bash nexo-dns.sh perf         → diagnóstico temporal de Pi-hole
 #     sudo bash nexo-dns.sh optimize     → reaplica la optimización
 #     bash nexo-dns.sh bench --json      → mide latencia del filtro y Unbound
@@ -45,7 +46,7 @@ fi
 
 # OJO: no llamarla VERSION. /etc/os-release define VERSION y al leerlo
 # machacaría la nuestra ("nexo-dns v13 (trixie)").
-NEXO_VERSION="4.9.0"
+NEXO_VERSION="4.9.1"
 CONF=/etc/nexo-dns.conf
 UNBOUND_CONF=/etc/unbound/unbound.conf.d/pi-hole.conf
 PIHOLE_TOML=/etc/pihole/pihole.toml
@@ -1195,6 +1196,69 @@ EOF
   return 1
 }
 
+# Identifica los archivos esperados sin interpretar rutas de un manifiesto.
+backup_digest() (
+  cd -- "$1" || exit 1
+  local name
+  [[ ! -L firewall && ! -L network-profile ]] || exit 1
+  # Mantener el formato de las copias DNS sin perfil de red.
+  if [[ -e network-profile ]]; then
+    [[ -f network-profile ]] && sha256sum -- network-profile || exit 1
+  fi
+  for name in "${UNBOUND_CONF##*/}" "${PIHOLE_TOML##*/}" "${AGH_YAML##*/}" "${CONF##*/}" .previous \
+              firewall/{complete,rollback.nft,active,enabled,FW_NFT,FW_UNIT,FW_NFTABLES_LOAD,FW_NFTABLES_DROPIN}; do
+    [[ ! -L "$name" ]] || exit 1
+    if [[ -e "$name" ]]; then
+      [[ -f "$name" ]] && sha256sum -- "$name" || exit 1
+    else
+      printf 'ausente  %s\n' "$name"
+    fi
+  done
+)
+
+backup_seal() {
+  touch "$1/.nexo-v2" && backup_digest "$1" > "$1/.hashes.tmp" &&
+    mv -fT -- "$1/.hashes.tmp" "$1/.nexo-dns-backup"
+}
+
+# Si hay un corte entre stop y la copia, el respaldo inicial puede estar obsoleto.
+backup_begin_stop() {
+  touch "$1/.capturing" && sync -f "$1"
+}
+
+# Publicar la última configuración completa antes de editar el archivo activo.
+backup_after_stop() {
+  local folder="$1" source="$2" tmp="$1/.after-stop.tmp"
+  if [[ "$source" == "$AGH_YAML" ]]; then tmp="$folder/port-after-stop.yaml"; fi
+  cp -p -- "$source" "$tmp" &&
+    mv -fT -- "$tmp" "$folder/${source##*/}" &&
+    backup_seal "$folder" && sync -f "$folder" &&
+    rm -f -- "$folder/.capturing" && sync -f "$folder"
+}
+
+backup_valid() {
+  local manifest="$1/.nexo-dns-backup"
+  [[ -s "$manifest" && -f "$manifest" && ! -L "$manifest" ]] &&
+    backup_digest "$1" | cmp -s - "$manifest"
+}
+
+backup_finish() {
+  # /etc, /opt y la copia en /var pueden estar en sistemas de archivos distintos.
+  sync && rm -f -- "$1/.pending" && sync -f "$1" ||
+    { err "No se pudo confirmar el cierre de la copia $1"; return 1; }
+}
+
+dns_pending() {
+  local path
+  for path in "$BACKUP_ROOT"/*/.pending; do
+    [[ -f "$path" ]] || continue
+    path=${path%/*}
+    if [[ ! -L "$path" && ${path##*/} =~ ^[0-9]{8}-[0-9]{6}[.][A-Za-z0-9]{6}$ ]]; then
+      printf '%s\n' "${path##*/}"
+    fi
+  done
+}
+
 backup_now() {
   local d f
   install -d -m 700 "$BACKUP_ROOT" || return 1
@@ -1207,7 +1271,7 @@ backup_now() {
       return 1
     fi
   done
-  touch "$d/.nexo-dns-backup" || return 1
+  backup_seal "$d" || return 1
   echo "$d"
 }
 
@@ -1241,6 +1305,7 @@ backup_prune() {
   paths=$(backup_paths "$kind") || return 1
   while IFS= read -r entry; do
     [[ -n "$entry" && "$BACKUP_ROOT/$entry" != "$keep" ]] || continue
+    [[ ! -e "$BACKUP_ROOT/$entry/.pending" ]] || continue
     if (( retained < 10 )); then
       retained=$((retained+1))
     else
@@ -1649,12 +1714,13 @@ agh_no_client_upstreams() {
 
 # AdGuard escribe al parar. La copia previa al stop puede estar desactualizada.
 agh_stop_snapshot() {
+  if [[ -n "${txn_dir:-}" && ! -f "$txn_dir/after-wizard.yaml" ]]; then
+    backup_begin_stop "$txn_dir" || return 1
+  fi
   systemctl stop "$AGH_SVC" || return 1
   [[ -n "${txn_dir:-}" ]] || return 0
   if [[ ! -f "$txn_dir/after-wizard.yaml" ]]; then
-    local snapshot="$txn_dir/${AGH_YAML##*/}"
-    cp -p -- "$AGH_YAML" "$txn_dir/port-after-stop.yaml" &&
-      mv -fT -- "$txn_dir/port-after-stop.yaml" "$snapshot" || return 1
+    backup_after_stop "$txn_dir" "$AGH_YAML" || return 1
   fi
   dns_touch_service "$AGH_SVC" "$AGH_YAML"
 }
@@ -1874,6 +1940,12 @@ dns_transaction() (
   local txn_resolved=0 resolved_dropin=/etc/systemd/resolved.conf.d/no-stub.conf
   local resolver_conf=/etc/resolv.conf svc
   local -A txn_enabled=() txn_active=() txn_services=() txn_files=()
+  local pending
+  pending=$(dns_pending)
+  if [[ -n "$pending" ]]; then
+    err "Revisa la transacción DNS pendiente antes de continuar. Copia: $pending"
+    exit 1
+  fi
   txn_dir=$(backup_now) || { err "No se pudo guardar una copia previa"; exit 1; }
   info "Copia en $txn_dir"
   for svc in $services; do
@@ -1888,9 +1960,24 @@ dns_transaction() (
     err "El firewall de Nexo está configurado, pero falta su tabla activa. Reaplica el firewall antes de cambiar servicios"
     exit 1
   fi
+  # Datos, nunca código. La marca sobrevive a SIGKILL y al reinicio.
+  {
+    printf '%s %s %s %s %s %s\n' "$action" "$ENGINE" "$txn_filter_port" "$txn_unbound_port" "${txn_filter_ip:--}" "$txn_fw"
+    for svc in $services; do
+      printf '%s %s %s\n' "$svc" "${txn_active[$svc]}" "${txn_enabled[$svc]:-not-found}"
+    done
+  } > "$txn_dir/.previous" || exit 1
+  # La copia en caliente de AdGuard no sirve para recuperar un corte previo al stop.
+  if [[ "$ENGINE" == adguard && "${txn_active[$AGH_SVC]:-0}" == 1 ]]; then
+    backup_begin_stop "$txn_dir" || exit 1
+  fi
+  backup_seal "$txn_dir" && touch "$txn_dir/.pending" && sync -f "$txn_dir" || exit 1
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  trap 'rc=$?; trap "" INT TERM; if (( rc != 0 )); then dns_rollback || :; fi; exit "$rc"' EXIT
+  trap 'exit 129' HUP
+  trap 'rc=$?; trap "" INT TERM HUP; if (( rc == 0 )) || dns_rollback; then
+    backup_finish "$txn_dir" || exit 1
+  fi; exit "$rc"' EXIT
   "$action" "$@"
   local rc=$?
   if (( rc == 0 )); then
@@ -2014,10 +2101,65 @@ dns_rollback() {
   fi
   if (( failed )); then
     err "Reversión incompleta. Revisa los servicios y la copia en $txn_dir"
+    return 1
   else
     warn "Se restauró el estado anterior"
   fi
 }
+
+# Reutiliza la reversión de Nexo solo en operaciones de configuración conocidas.
+# Altas, cambio de motor y asistente pueden haber creado credenciales nuevas.
+dns_recover() (
+  local id="$1" action saved_engine txn_filter_port txn_unbound_port txn_filter_ip txn_fw_changed
+  local txn_filter_svc txn_dir="$BACKUP_ROOT/$1" svc active enabled path target
+  local txn_agh_setup=0 txn_agh_fresh=0 txn_keep_new=0 txn_resolved=0 txn_conf_changed=1
+  local -A txn_enabled=() txn_active=() txn_services=() txn_files=()
+  [[ "$id" =~ ^[0-9]{8}-[0-9]{6}[.][A-Za-z0-9]{6}$ && ! -L "$txn_dir" &&
+     ! -L "$BACKUP_ROOT" && ! -e "$txn_dir/after-wizard.yaml" && ! -L "$txn_dir/after-wizard.yaml" &&
+     -f "$txn_dir/.pending" && ! -L "$txn_dir/.pending" ]] || { err "Copia pendiente no válida"; exit 1; }
+  backup_valid "$txn_dir" || { err "No se confirmó la integridad de la copia"; exit 1; }
+  if [[ -e "$txn_dir/.capturing" || -L "$txn_dir/.capturing" ]]; then
+    err "Copia interrumpida antes de confirmar la configuración del servicio. Revisa la configuración actual antes de restaurar"
+    exit 1
+  fi
+  if [[ -e "$txn_dir/network-profile" ]]; then
+    err "Recuperación manual desde consola. Revisa NetworkManager y el filtro en $txn_dir"
+    exit 1
+  fi
+  {
+    read -r action saved_engine txn_filter_port txn_unbound_port txn_filter_ip txn_fw_changed || exit 1
+    while read -r svc active enabled; do
+      case "$svc" in unbound|pihole-FTL|AdGuardHome) ;; *) exit 1 ;; esac
+      [[ "$active" =~ ^[01]$ && "$enabled" =~ ^[a-z-]+$ ]] || exit 1
+      txn_active[$svc]=$active; txn_enabled[$svc]=$enabled; txn_services[$svc]=1
+    done
+  } < "$txn_dir/.previous"
+  case "$action" in
+    dns_change_filter_port|dns_change_unbound|dns_change_web_port|dns_optimize|dns_restore_engine_backup|dns_add_adguard_lists) ;;
+    *) err "Revisión manual necesaria. Conserva la copia $txn_dir y los datos del asistente"; exit 1 ;;
+  esac
+  [[ "$saved_engine" == "$ENGINE" && "$txn_fw_changed" =~ ^[01]$ ]] &&
+    valid_port "$txn_filter_port" && valid_port "$txn_unbound_port" || exit 1
+  if [[ "$txn_filter_ip" == - ]]; then txn_filter_ip=""; else valid_ip "$txn_filter_ip" || exit 1; fi
+  txn_filter_svc=$(engine_svc)
+  [[ -v txn_services[$txn_filter_svc] ]] || exit 1
+  target="$PIHOLE_TOML"
+  if [[ "$ENGINE" == adguard ]]; then target="$AGH_YAML"; fi
+  txn_files[$target]=1
+  if [[ -v txn_services[unbound] ]]; then txn_files[$UNBOUND_CONF]=1; fi
+  for path in "$CONF" "${!txn_files[@]}"; do
+    [[ -f "$txn_dir/${path##*/}" && ! -L "$path" ]] || { err "Revisa manualmente $path"; exit 1; }
+  done
+  if (( txn_fw_changed )); then
+    [[ -f "$txn_dir/firewall/complete" ]] && nft -c -f "$txn_dir/firewall/rollback.nft" || exit 1
+  elif fw_active; then
+    err "El estado del cortafuegos ha cambiado. Revisa la copia antes de continuar"
+    exit 1
+  fi
+  warn "Se recuperarán $action, los servicios afectados, los ajustes y las reglas guardadas en $txn_dir"
+  yes_no "¿Restaurar el estado anterior? Se interrumpirá el DNS" || exit 1
+  dns_rollback && backup_finish "$txn_dir"
+)
 
 dns_touch_service() {
   txn_services[$1]=1
@@ -2128,24 +2270,48 @@ dns_read_engine_web_port() {
   if valid_port "$address"; then WEB_PORT="$((10#$address))"; fi
 }
 
-# Descarga un instalador oficial con el mismo criterio para AdGuard y Tailscale:
-# temporal, HTTPS, sintaxis válida, palabra esperada y SHA-256 antes de ejecutar.
-fetch_and_run_installer() {   # $1 URL · $2 palabra esperada · $3... argumentos
-  local url="$1" needle="$2" f hash
-  shift 2
-  f=$(mktemp) || { err "No se pudo crear un fichero temporal"; return 1; }
-  if ! curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
-       --connect-timeout 10 --max-time 120 -o "$f" "$url"; then
-    rm -f "$f"; err "No se pudo descargar $url"; return 1
-  fi
-  if ! bash -n "$f" || ! grep -qi "$needle" "$f"; then
-    rm -f "$f"; err "El fichero descargado no parece un instalador válido"; return 1
-  fi
-  hash=$(sha256sum "$f" | awk '{print $1}')
-  info "SHA-256 del instalador descargado: $hash"
-  if ! bash "$f" "$@"; then rm -f "$f"; return 1; fi
-  rm -f "$f"
+# Las URLs y los SHA-256 se revisan juntos (docs/integridad-instaladores.md).
+installer_pin() {
+  case "$1" in
+    pihole) printf '%s %s\n' \
+      'https://raw.githubusercontent.com/pi-hole/pi-hole/f961c0b318cbfdb2e3e628e2f60c35952a915968/automated%20install/basic-install.sh' \
+      '755d4fe51cdfa29352df9e172f950acbe4da1d0a497ed9f3ba6e72c4c4bc29ba' ;;
+    adguard) printf '%s %s\n' \
+      'https://raw.githubusercontent.com/AdguardTeam/AdGuardHome/7c3f460f922741e5482748d1cfa09d2bee9623f1/scripts/install.sh' \
+      '717e17eebc6e1c2a116c693d0bce15b69b2c99a105879db0abdbba25c34f0697' ;;
+    tailscale) printf '%s %s\n' \
+      'https://raw.githubusercontent.com/tailscale/tailscale/6384c5362f1e90bed038436d28f586fb14d2954b/scripts/installer.sh' \
+      '361bef21cb4bd5d6a5d09d00863231dec9da07a0d17a8cd9f39bc55e62628558' ;;
+    *) return 1 ;;
+  esac
 }
+
+fetch_and_run_installer() (   # $1 proveedor · $2... argumentos
+  local provider="$1" url expected f hash
+  shift
+  if ! IFS=' ' read -r url expected < <(installer_pin "$provider") ||
+     [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+    err "No hay un instalador aprobado para $provider"
+    return 1
+  fi
+  f=$(mktemp) || { err "No se pudo crear un fichero temporal"; return 1; }
+  trap 'rm -f -- "$f"' EXIT
+  if ! curl --disable --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
+       --connect-timeout 10 --max-time 120 -o "$f" "$url"; then
+    err "No se pudo descargar el instalador de $provider"
+    return 1
+  fi
+  if ! hash=$(sha256sum < "$f") || [[ "${hash%% *}" != "$expected" ]]; then
+    err "Falló la verificación SHA-256 del instalador de $provider"
+    return 1
+  fi
+  if ! bash -n -- "$f"; then
+    err "El instalador de $provider tiene errores de sintaxis"
+    return 1
+  fi
+  info "SHA-256 verificado para $provider: $expected"
+  bash -- "$f" "$@"
+)
 
 agh_choose_setup() {
   # El modo local del llamador se usa también al preparar el firewall.
@@ -2564,9 +2730,7 @@ dns_install_filter() {
       # El instalador registra e intenta iniciar la unidad. La condición la
       # mantiene inactiva mientras existe el drop-in, incluso tras reiniciar.
       agh_setup_owned || return 1
-      fetch_and_run_installer \
-        "https://raw.githubusercontent.com/AdguardTeam/AdGuardHome/master/scripts/install.sh" \
-        adguard -v || { err "Falló la instalación de AdGuard Home"; return 1; }
+      fetch_and_run_installer adguard -v || { err "Falló la instalación de AdGuard Home"; return 1; }
       detect_adguard
     fi
     (( AGH_PRESENT )) || { err "No aparece el binario de AdGuard Home"; return 1; }
@@ -2583,8 +2747,7 @@ dns_install_filter() {
     if ! need pihole; then
       warn "El instalador oficial de Pi-hole es interactivo."
       dns_touch_engine
-      fetch_and_run_installer https://install.pi-hole.net pi-hole \
-        || { err "Falló la instalación de Pi-hole"; return 1; }
+      fetch_and_run_installer pihole || { err "Falló la instalación de Pi-hole"; return 1; }
     fi
     detect_pihole
     (( PH_MAJOR >= 6 )) || { err "Se necesita Pi-hole v6"; return 1; }
@@ -2749,7 +2912,11 @@ dns_change_web_port() {
   dns_verify_engine "$PIHOLE_PORT" || return 1
   WEB_PORT="$np"
   dns_finish_firewall && dns_restore_activity "$svc" && dns_save_conf || return 1
-  ok "Panel configurado en http://$LISTEN_IP:$np$suffix"
+  if [[ "$ENGINE" == adguard ]]; then
+    ok "Panel de AdGuard configurado en $new. Comprueba el túnel y los proxies antes de cerrar tu sesión"
+  else
+    ok "Panel configurado en http://$LISTEN_IP:$np$suffix"
+  fi
 }
 
 # ═════════════════════════════════════════════════════════ CAMBIO DE IP ════════
@@ -2760,65 +2927,234 @@ detect_net_stack() {
   else echo desconocido; fi
 }
 
+# Seleccionar por UUID y limitar los cambios al perfil que realmente gobierna
+# la ruta por defecto. Las consolas virtuales de la VM también son válidas.
+network_default_ipv4() {
+  local routes
+  routes=$(ip -4 route show default) || return 1
+  [[ "$routes" != *$'\n'* ]] || return 1
+  [[ "$routes" =~ ^default[[:space:]]via[[:space:]]([0-9.]+)[[:space:]]dev[[:space:]]([a-zA-Z0-9_.-]+)([[:space:]]|$) ]] || return 1
+  printf '%s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+}
+
+ip_active_addresses() {
+  local observed
+  observed=$(ip -o -4 addr show dev "$1" scope global) || return 1
+  awk '$3=="inet" {print $4}' <<<"$observed" | sort
+}
+
+ip_profile_matches() {
+  local expected observed stored
+  expected=$(tr ',' '\n' <<<"$1" | sort)
+  observed=$(ip_active_addresses "$ip_dev") || return 1
+  stored=$(nmcli -g ipv4.addresses con show uuid "$ip_uuid") || return 1
+  [[ "${stored//[[:space:]]/}" == "$1" && "$observed" == "$expected" ]] &&
+    [[ $(network_default_ipv4) == "$ip_gateway $ip_dev" ]]
+}
+
+ip_plan_addresses() {
+  python3 -I -c '
+import ipaddress as ip
+import sys
+
+old, new, gateway = map(ip.IPv4Address, sys.argv[1:4])
+interfaces = [ip.IPv4Interface(item) for item in sys.argv[4].split(",")]
+lan = [item for item in interfaces if item.ip == old]
+private = [ip.IPv4Network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+if len(lan) != 1 or not any(lan[0].network.subnet_of(net) for net in private):
+    sys.exit("La IP actual debe pertenecer a una subred privada estática")
+net = lan[0].network
+if gateway not in net or new not in net or new in (gateway, net.network_address, net.broadcast_address):
+    sys.exit("La IP nueva debe ser un host de la misma subred y distinta del gateway")
+if any(new == item.ip for item in interfaces) or any(new == ip.IPv4Interface(item).ip for item in sys.argv[5].split()):
+    sys.exit("La dirección ya está asignada localmente")
+print(",".join(f"{new}/{item.network.prefixlen}" if item.ip == old else str(item) for item in interfaces))
+' "$@"
+}
+
+ip_adguard_candidate() {
+  # Solo se edita dns.bind_hosts. Preservar la sintaxis y el resto del YAML.
+  python3 -I - "$AGH_YAML" "$1" "$2" "$3" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+source, target = map(Path, sys.argv[1:3])
+old, new = sys.argv[3:]
+text = source.read_text(encoding="utf-8")
+dns = re.search(r"(?m)^dns:[ \t]*(?:#[^\n]*)?\n((?:[ \t#][^\n]*\n|\n)*)", text)
+if not dns:
+    sys.exit("No se reconoce la sección dns")
+key = re.search(r"(?m)^  bind_hosts:[ \t]*(.*?)$", dns[1])
+if not key:
+    sys.exit("No se reconoce dns.bind_hosts")
+inline = re.fullmatch(r"(\[[^]\n]*\])[ \t]*(?:#.*)?", key[1])
+if inline:
+    start, end = key.span(1)
+    entries = inline[1][1:-1].split(",")
+    scalar = re.compile(r"^([ \t]*)(['\"]?)([0-9A-Fa-f:.]+)(\2)([ \t]*)$")
+elif not key[1] or key[1].startswith("#"):
+    start = key.end() + 1
+    block = re.match(r"(?:[ \t]{2,4}- [^\n]*\n|[ \t]*#[^\n]*\n|\n)+", dns[1][start:])
+    if not block:
+        sys.exit("Lista dns.bind_hosts vacía o no admitida")
+    end = start + block.end()
+    entries = block[0].splitlines(keepends=True)
+    scalar = re.compile(r"^([ \t]{2,4}-[ \t]+)(['\"]?)([0-9A-Fa-f:.]+)(\2)([ \t]*(?:#[^\n]*)?\n)$")
+else:
+    sys.exit("Formato dns.bind_hosts no admitido")
+
+seen = set()
+for index, entry in enumerate(entries):
+    if not inline and (not entry.strip() or entry.lstrip().startswith("#")):
+        continue
+    value = scalar.fullmatch(entry)
+    if not value:
+        sys.exit("Entrada de dns.bind_hosts no admitida")
+    address = value[3]
+    seen.add(address)
+    if address == old:
+        entries[index] = value[1] + value[2] + new + value[4] + value[5]
+if old not in seen and "0.0.0.0" not in seen:
+    sys.exit("La IP anterior no aparece en dns.bind_hosts")
+if old in seen and new in seen:
+    sys.exit("La IP nueva ya aparece en dns.bind_hosts")
+replacement = "[" + ",".join(entries) + "]" + key[1][inline.end(1):] if inline else "".join(entries)
+start += dns.start(1)
+end += dns.start(1)
+target.write_text(text[:start] + replacement + text[end:], encoding="utf-8")
+PY
+}
+
+ip_apply_profile() {
+  nmcli --wait 15 con mod uuid "$ip_uuid" ipv4.addresses "$1" &&
+    nmcli --wait 35 con up uuid "$ip_uuid" ifname "$ip_dev" &&
+    ip_profile_matches "$1"
+}
+
+ip_change_rollback() {
+  local failed=0 agh_restored=1
+  if (( ip_agh_changed )); then
+    systemctl stop "$AGH_SVC" &&
+      dns_restore_file "$AGH_YAML" "$ip_backup/${AGH_YAML##*/}" || { failed=1; agh_restored=0; }
+  fi
+  if (( ip_profile_changed )); then ip_apply_profile "$ip_previous" || failed=1; fi
+  if (( ip_agh_stopped && agh_restored )); then systemctl start "$AGH_SVC" || failed=1; fi
+  if (( ip_conf_changed )); then dns_restore_file "$CONF" "$ip_backup/${CONF##*/}" || failed=1; fi
+  local LISTEN_IP="$ip_old"
+  if (( ! failed )); then dns_wait_ready "$ip_service" "$PIHOLE_PORT" 5 && dns_verify_lan || failed=1; fi
+  if (( failed )); then
+    err "Reversión incompleta. Usa la consola y la copia en $ip_backup"
+    return 1
+  fi
+  warn "Se restauró la IP anterior y se comprobó el DNS"
+}
+
 change_ip() {
+  local rc=0
+  apply_ip_change || rc=$?
+  pause
+  return "$rc"
+}
+
+apply_ip_change() (
   clear_screen; step "IP del servidor"
-  local stack; stack=$(detect_net_stack)
-  echo "  IP actual : ${BLD}$LISTEN_IP${NC}"
-  echo "  Gestor de red detectado: ${BLD}$stack${NC}"
-  ip -4 -br addr show scope global | sed 's/^/    /'
-  echo
-  if [[ "$stack" != "nm" ]]; then
-    err "Solo sé cambiar la IP con NetworkManager, y aquí hay '$stack'."
-    echo
-    case "$stack" in
-      netplan)
-        info "Edita /etc/netplan/*.yaml y aplica con:  sudo netplan apply" ;;
-      ifupdown)
-        info "Edita /etc/network/interfaces y reinicia la red" ;;
-      *) info "No reconozco el gestor de red de este sistema" ;;
-    esac
-    warn "No lo toco a ciegas: un error aquí te deja sin acceso a la máquina."
-    pause; return
+  local console pending
+  pending=$(dns_pending)
+  if [[ -n "$pending" ]]; then
+    err "Revisa el cambio pendiente antes de modificar la IP. Copia: $pending"
+    return 1
+  fi
+  console=$(tty) || { err "Se requiere una consola local"; return 1; }
+  if [[ -n "${SSH_CONNECTION:-}${SSH_CLIENT:-}${SSH_TTY:-}" ||
+        ! "$console" =~ ^/dev/(tty[0-9]+|ttyS[0-9]+|ttyAMA[0-9]+|hvc[0-9]+|xvc[0-9]+|console)$ ]]; then
+    err "Cambia la IP desde la consola física o virtual del servidor"
+    return 1
+  fi
+  local ip_gateway ip_dev ip_uuid connection route
+  [[ $(detect_net_stack) == nm ]] || { err "Esta operación necesita NetworkManager activo"; return 1; }
+  route=$(network_default_ipv4) || { err "Se requiere una única ruta IPv4 por defecto con gateway"; return 1; }
+  read -r ip_gateway ip_dev <<<"$route"
+  connection=$(nmcli -g UUID,DEVICE con show --active) || return 1
+  ip_uuid=$(awk -F: -v dev="$ip_dev" '$2==dev {print $1}' <<<"$connection")
+  if [[ ! "$ip_uuid" =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ||
+        $(nmcli -g connection.type con show uuid "$ip_uuid") != 802-3-ethernet ||
+        $(nmcli -g ipv4.method con show uuid "$ip_uuid") != manual ||
+        $(nmcli -g ipv4.gateway con show uuid "$ip_uuid") != "$ip_gateway" ]]; then
+    err "Se requiere un perfil Ethernet estático que gestione el gateway activo"
+    return 1
   fi
 
-  err "AVISO: si estás por SSH, cambiar la IP CORTA la sesión."
-  warn "Reconectarás a la IP nueva. Si te equivocas de máscara o de gateway,"
-  warn "te quedas sin acceso remoto hasta enchufar un teclado a la máquina."
-  echo
-  local c; c=$(ask "Escribe SI en mayúsculas para seguir:")
-  [[ "$c" == "SI" ]] || { info "Cancelado"; pause; return; }
+  local ip_old="$LISTEN_IP" ip_new ip_previous ip_next assigned ip_service web
+  ip_previous=$(nmcli -g ipv4.addresses con show uuid "$ip_uuid") || return 1
+  ip_previous="${ip_previous//[[:space:]]/}"
+  ip_profile_matches "$ip_previous" || { err "Las IP efectivas y las del perfil difieren"; return 1; }
+  ip_service=$(engine_svc)
+  if [[ -L "$CONF" || -L "$AGH_YAML" ]] || ! systemctl is-active --quiet "$ip_service" ||
+     ! dns_verify_lan; then
+    err "Se necesita el filtro activo, DNS funcional y archivos locales de configuración"
+    return 1
+  fi
+  if [[ "$ENGINE" == adguard ]]; then
+    web=$(agh_get http address) || return 1
+    web=$(agh_scalar "$web")
+    if [[ -z "$web" || "$web" == "$ip_old:"* ]]; then
+      err "El panel de AdGuard necesita una dirección compatible con el cambio"
+      return 1
+    fi
+  fi
+  info "Perfil $ip_uuid sobre $ip_dev. IPv4 actuales: $ip_previous"
+  ip_new=$(ask "Nueva IP de la misma subred:")
+  valid_ip "$ip_new" || { err "IP inválida"; return 1; }
+  assigned=$(ip -o -4 addr show | awk '$3=="inet" {print $4}') || return 1
+  ip_next=$(ip_plan_addresses "$ip_old" "$ip_new" "$ip_gateway" "$ip_previous" "$assigned") || return 1
+  need arping || { err "Instala iputils-arping para comprobar conflictos en la LAN"; return 1; }
+  info "IPv4 propuestas: $ip_next · gateway: $ip_gateway"
+  warn "Puede interrumpir la LAN y el DNS mientras se activa el perfil. Revisa las reservas DHCP y las referencias a $ip_old."
+  [[ $(ask "Escribe SI para aplicar:") == SI ]] || { info "Cancelado"; return 0; }
+  ip_profile_matches "$ip_previous" || { err "El perfil cambió después de la vista previa"; return 1; }
+  arping -D -q -c 2 -w 3 -I "$ip_dev" "$ip_new" || { err "No se pudo descartar un conflicto ARP"; return 1; }
 
-  local nip cidr gw gw_def dev con
-  nip=$(ask "Nueva IP (ej. 192.168.1.10):")
-  valid_ip "$nip" || { err "IP inválida"; pause; return; }
-  cidr=$(ask "Máscara en bits [24]:" 24)
-  # 10# obliga a base decimal: sin él, "08" es un error de sintaxis octal y
-  # "024" valdría 20.
-  [[ "$cidr" =~ ^[0-9]+$ ]] && (( 10#$cidr >= 8 && 10#$cidr <= 32 )) \
-    || { err "Máscara inválida"; pause; return; }
-  cidr=$(( 10#$cidr ))
-  gw_def=$(ip route show default | awk '/default/{print $3; exit}')
-  gw=$(ask "Puerta de enlace [$gw_def]:" "$gw_def")
-  valid_ip "$gw" || { err "Gateway inválido"; pause; return; }
+  local ip_backup ip_profile_changed=0 ip_agh_changed=0 ip_agh_stopped=0 ip_conf_changed=0
+  ip_backup=$(backup_now) || { err "No se pudo guardar el respaldo"; return 1; }
+  printf 'UUID=%s\nDEVICE=%s\nIPV4_ADDRESSES=%s\n' "$ip_uuid" "$ip_dev" "$ip_previous" > "$ip_backup/network-profile" || return 1
+  info "Copia en $ip_backup"
+  if [[ "$ENGINE" == adguard ]]; then
+    ip_adguard_candidate "$ip_backup/candidate.yaml" "$ip_old" "$ip_new" || return 1
+  fi
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  backup_seal "$ip_backup" && touch "$ip_backup/.pending" && sync -f "$ip_backup" ||
+    { err "No se pudo asegurar la copia de red en $ip_backup"; return 1; }
+  # No retirar la marca si falló la reversión. Un corte exige revisión local.
+  trap 'rc=$?; trap "" INT TERM HUP
+    if (( rc == 0 )) || ip_change_rollback; then
+      backup_finish "$ip_backup" || exit 1
+    fi
+    exit "$rc"' EXIT
 
-  dev=$(ip route show default | awk '/default/{print $5; exit}')
-  con=$(nmcli -t -f NAME,DEVICE con show --active 2>/dev/null | awk -F: -v d="$dev" '$2==d{print $1; exit}')
-  [[ -z "$con" ]] && { err "No encuentro la conexión de NetworkManager para $dev"; pause; return; }
+  # AdGuard Home guarda el YAML al parar. Capturar y editar esa última versión.
+  if [[ "$ENGINE" == adguard ]] && ! cmp -s "$AGH_YAML" "$ip_backup/candidate.yaml"; then
+    backup_begin_stop "$ip_backup" || return 1
+    ip_agh_stopped=1
+    systemctl stop "$AGH_SVC" &&
+      backup_after_stop "$ip_backup" "$AGH_YAML" &&
+      ip_adguard_candidate "$ip_backup/candidate.yaml" "$ip_old" "$ip_new" &&
+      agh_validate_config "$ip_backup/candidate.yaml" || return 1
+    ip_agh_changed=1
+    cat "$ip_backup/candidate.yaml" > "$AGH_YAML" || return 1
+  fi
 
-  info "Conexión '$con' sobre $dev → $nip/$cidr, gw $gw"
-  warn "Se aplica en 5 segundos. Aquí se corta la sesión."
-  sleep 5
-  # Desacoplado del SSH: el cambio termina aunque el terminal muera a mitad.
-  # Los nombres de conexiones son datos: nunca interpolarlos en código root.
-  setsid nohup bash -c '
-    nmcli con mod "$1" ipv4.method manual ipv4.addresses "$2" ipv4.gateway "$3" &&
-    nmcli con up "$1"
-  ' nexo-ipchange "$con" "$nip/$cidr" "$gw" >/var/log/nexo-dns-ipchange.log 2>&1 &
-  LISTEN_IP="$nip"; save_conf
-  echo; ok "Lanzado. Reconecta con:  ssh usuario@$nip"
-  echo "  Registro: /var/log/nexo-dns-ipchange.log"
-  exit 0
-}
+  ip_profile_changed=1
+  ip_apply_profile "$ip_next" || { err "No se verificó la activación del perfil IPv4"; return 1; }
+  if (( ip_agh_stopped )); then systemctl start "$AGH_SVC" || return 1; fi
+  LISTEN_IP="$ip_new"
+  dns_wait_ready "$ip_service" "$PIHOLE_PORT" 5 && dns_verify_lan || return 1
+  ip_conf_changed=1
+  save_conf || return 1
+  ok "Guardado y comprobado: $LISTEN_IP"
+)
 
 # ══════════════════════════════════════════════════════════ TAILSCALE ══════════
 install_tailscale() {
@@ -2826,9 +3162,8 @@ install_tailscale() {
   if need tailscale; then
     ok "Ya instalado: $(tailscale version 2>/dev/null | head -1)"
   else
-    info "Descargando el instalador oficial de tailscale.com..."
-    fetch_and_run_installer "https://tailscale.com/install.sh" "tailscale" \
-      || { err "Falló la instalación"; pause; return; }
+    info "Descargando el instalador oficial de Tailscale..."
+    fetch_and_run_installer tailscale || { err "Falló la instalación"; pause; return 1; }
     ok "Tailscale instalado"
   fi
   echo
@@ -2843,50 +3178,191 @@ install_tailscale() {
 # Compara versiones tipo 1.98.8 >= 1.54
 ver_ge() { [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" == "$2" ]]; }
 
+TS_GRO_UNIT=/etc/systemd/system/tailscale-udp-gro.service
+TS_FORWARD_CONF=/etc/sysctl.d/99-tailscale.conf
+
+tailscale_local_prefs() {
+  tailscale debug prefs | python3 -I -c '
+import json, sys
+try:
+    prefs = json.load(sys.stdin)
+    dns, routes = prefs["CorpDNS"], prefs.get("AdvertiseRoutes")
+except (ValueError, KeyError, TypeError):
+    sys.exit("Preferencias de Tailscale no reconocidas")
+if type(dns) is not bool or (routes is not None and not isinstance(routes, list)):
+    sys.exit("Preferencias de Tailscale no reconocidas")
+print(str(dns).lower(), int(bool(routes)))
+'
+}
+
+tailscale_gro_state() {
+  local features
+  features=$(ethtool -k "$1") || return 1
+  awk '
+    $1=="rx-udp-gro-forwarding:" && NF==2 && $2~/^(on|off)$/ { forward=$2 }
+    $1=="rx-gro-list:" && NF==2 && $2~/^(on|off)$/ { list=$2 }
+    END { if (forward && list) print forward, list; else exit 1 }
+  ' <<<"$features"
+}
+
+tailscale_set_forwarding() {
+  sysctl -q -w "net.ipv4.ip_forward=$1" "net.ipv6.conf.all.forwarding=$2" &&
+    [[ $(sysctl -n net.ipv4.ip_forward) == "$1" &&
+       $(sysctl -n net.ipv6.conf.all.forwarding) == "$2" ]]
+}
+
+tailscale_restore() {
+  local backup="$1" failed=0 dev forward list v4 v6
+  if [[ -f "$backup/gro.before" ]]; then
+    read -r dev forward list < "$backup/gro.before" || return 1
+    if [[ ! "$dev" =~ ^[a-zA-Z0-9_.-]+$ ||
+          ! "$forward" =~ ^(on|off)$ || ! "$list" =~ ^(on|off)$ ]]; then return 1; fi
+    if [[ -e "$TS_GRO_UNIT" || -L "$TS_GRO_UNIT" ]]; then
+      if [[ -L "$TS_GRO_UNIT" ]] || ! cmp -s "$backup/unit" "$TS_GRO_UNIT" ||
+         ! systemctl disable --now "${TS_GRO_UNIT##*/}" ||
+         ! rm -- "$TS_GRO_UNIT"; then
+        failed=1
+      fi
+    fi
+    systemctl daemon-reload || failed=1
+    if (( ! failed )); then
+      ethtool -K "$dev" rx-udp-gro-forwarding "$forward" rx-gro-list "$list" &&
+        [[ $(tailscale_gro_state "$dev") == "$forward $list" ]] || failed=1
+    fi
+  fi
+  if [[ -f "$backup/forward.before" ]]; then
+    read -r v4 v6 < "$backup/forward.before" || return 1
+    if [[ ! "$v4" =~ ^[01]$ || ! "$v6" =~ ^[01]$ ]]; then return 1; fi
+    if [[ -e "$TS_FORWARD_CONF" || -L "$TS_FORWARD_CONF" ]]; then
+      if [[ -L "$TS_FORWARD_CONF" ]] || ! cmp -s "$backup/sysctl" "$TS_FORWARD_CONF" ||
+         ! rm -- "$TS_FORWARD_CONF"; then
+        failed=1
+      else
+        tailscale_set_forwarding "$v4" "$v6" || failed=1
+      fi
+    else
+      tailscale_set_forwarding "$v4" "$v6" || failed=1
+    fi
+  fi
+  if [[ -f "$backup/dns.before" ]]; then
+    local dns prefs
+    read -r dns < "$backup/dns.before" || return 1
+    [[ "$dns" == true || "$dns" == false ]] || return 1
+    tailscale set "--accept-dns=$dns" &&
+      prefs=$(tailscale_local_prefs) && [[ "${prefs%% *}" == "$dns" ]] || failed=1
+  fi
+  if (( failed )); then
+    err "Reversión incompleta. Estado anterior en $backup"
+    return 1
+  fi
+  sync || { err "No se pudo confirmar la restauración. Se conserva $backup"; return 1; }
+  rm -f -- "$backup"/{node,dns.before,forward.before,gro.before,sysctl,unit} &&
+    rmdir -- "$backup" || return 1
+  ok "Se restauraron los ajustes de Tailscale"
+}
+
 optimize_tailscale() {
+  local rc=0
+  apply_tailscale_optimization || rc=$?
+  pause
+  return "$rc"
+}
+
+apply_tailscale_optimization() (
   clear_screen; step "Optimizar Tailscale"
-  need tailscale || { err "Tailscale no está instalado"; pause; return; }
-  tailscale status >/dev/null 2>&1 || { warn "Instalado pero sin sesión. Ejecuta: sudo tailscale up"; pause; return; }
+  need tailscale || { err "Tailscale no está instalado"; return 1; }
+  tailscale status >/dev/null 2>&1 || { err "No se pudo consultar la sesión de Tailscale"; return 1; }
 
-  local tsip tsver kver
-  tsip=$(tailscale ip -4 2>/dev/null | head -1)
-  tsver=$(tailscale version 2>/dev/null | head -1 | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+')
-  kver=$(uname -r | grep -oE '^[0-9]+\.[0-9]+')
-  echo "  IP en el tailnet : ${BLD}${tsip:-?}${NC}"
-  echo "  Tailscale        : ${tsver:-?}     Kernel: ${kver:-?}"
-  echo
-
-  # ── 1. Evitar el bucle de DNS ──
-  if tailscale debug prefs 2>/dev/null | grep -q '"CorpDNS": true'; then
-    info "Desactivando accept-dns (si esta máquina es el DNS del tailnet, se"
-    info "resolvería a sí misma en bucle)"
-    tailscale set --accept-dns=false 2>/dev/null && ok "accept-dns = false" || warn "No se pudo cambiar"
-  else
-    ok "accept-dns ya estaba desactivado"
+  local tsip tsver kver prefs corp routing choice backup="$BACKUP_ROOT/tailscale-optimization"
+  tsip=$(tailscale ip -4) && valid_ip "$tsip" ||
+    { err "No se pudo identificar la IPv4 del nodo Tailscale"; return 1; }
+  info "IP del nodo Tailscale: $tsip"
+  if [[ -e "$backup" || -L "$backup" ]]; then
+    if [[ -L "$backup" || ! -f "$backup/node" || $(<"$backup/node") != "$tsip" ]]; then
+      err "Verifica la copia previa en $backup antes de continuar"
+      return 1
+    fi
+    info "Hay una copia de los ajustes anteriores en $backup"
+    [[ $(ask "Escribe REVERTIR para restaurarla:") == REVERTIR ]] || return 0
+    tailscale_restore "$backup"
+    return $?
   fi
 
-  # ── 2. UDP GRO forwarding ──
-  # Optimización documentada por Tailscale para exit nodes y subnet routers.
-  # Requiere Tailscale >= 1.54 y kernel >= 6.2; por debajo puede empeorarlo.
-  echo
-  if ! ver_ge "${tsver:-0}" 1.54; then
-    warn "UDP GRO necesita Tailscale >= 1.54 (tienes ${tsver:-?}). Se omite."
-  elif ! ver_ge "${kver:-0}" 6.2; then
-    warn "UDP GRO necesita kernel >= 6.2 (tienes ${kver:-?}). Se omite."
-  elif ! need ethtool; then
-    warn "Falta ethtool. Instálalo con: apt-get install -y ethtool"
+  prefs=$(tailscale_local_prefs) || { err "No se pudieron leer las preferencias de Tailscale"; return 1; }
+  read -r corp routing <<<"$prefs"
+  tsver=$(tailscale version 2>/dev/null | sed -nE '1s/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/p')
+  kver=$(uname -r | sed -nE 's/^([0-9]+\.[0-9]+).*/\1/p')
+  info "Vista previa · Tailscale ${tsver:-?} · kernel ${kver:-?}"
+  if [[ "$corp" == true ]]; then
+    info "accept-dns: true → false. Si este nodo usa DNS o dominios del tailnet, su resolución puede cambiar"
   else
-    local dev; dev=$(ip route show default | awk '/default/{print $5; exit}')
-    if [[ -z "$dev" ]]; then
-      warn "No encuentro la interfaz de salida"
-    else
-      info "Activando UDP GRO forwarding en $dev"
-      if ethtool -K "$dev" rx-udp-gro-forwarding on rx-gro-list off 2>/dev/null; then
-        ok "UDP GRO activado"
-        local ethbin; ethbin=$(command -v ethtool)
-        cat > /etc/systemd/system/tailscale-udp-gro.service <<EOF
+    info "accept-dns: false (sin cambios)"
+  fi
+
+  local v4="" v6="" enable_forward=0 route dev="" gro="" ethbin=""
+  if (( routing )); then
+    if [[ ! -e "$TS_FORWARD_CONF" && ! -L "$TS_FORWARD_CONF" ]]; then
+      v4=$(sysctl -n net.ipv4.ip_forward 2>/dev/null) || v4=""
+      v6=$(sysctl -n net.ipv6.conf.all.forwarding 2>/dev/null) || v6=""
+      if [[ "$v4" =~ ^[01]$ && "$v6" =~ ^[01]$ && "$v4 $v6" != "1 1" ]]; then
+        enable_forward=1
+        info "Reenvío IPv4/IPv6: $v4/$v6 → 1/1, persistente en $TS_FORWARD_CONF"
+      fi
+    fi
+    if ver_ge "${tsver:-0}" 1.54 && ver_ge "${kver:-0}" 6.2 &&
+       need ethtool && [[ ! -e "$TS_GRO_UNIT" && ! -L "$TS_GRO_UNIT" ]] &&
+       ! systemctl cat "${TS_GRO_UNIT##*/}" >/dev/null 2>&1 &&
+       route=$(network_default_ipv4); then
+      dev=${route##* }
+      ethbin=$(command -v ethtool)
+      if [[ "$ethbin" =~ ^/[a-zA-Z0-9_./-]+$ ]]; then gro=$(tailscale_gro_state "$dev") || gro=""; fi
+      if [[ "$gro" == "on off" ]]; then gro=""; fi
+      if [[ -n "$gro" ]]; then
+        info "UDP GRO en $dev: $gro → on off, persistente con ${TS_GRO_UNIT##*/}"
+      fi
+    fi
+  fi
+  if (( ! enable_forward )); then info "Reenvío IPv4/IPv6: sin cambios"; fi
+  if [[ -z "$gro" ]]; then info "UDP GRO: sin cambios"; fi
+
+  if [[ "$ENGINE" == adguard ]]; then check_adguard_tailnet "$tsip"; else check_pihole_tailnet; fi
+  if [[ "$corp" == false && -z "$gro" ]] && (( ! enable_forward )); then return 0; fi
+
+  choice=$(ask "Escribe APLICAR para confirmar los cambios:")
+  [[ "$choice" == APLICAR ]] || { info "Cancelado"; return 0; }
+  [[ $(tailscale_local_prefs) == "$prefs" &&
+     $(tailscale ip -4) == "$tsip" ]] || { err "Cambió el estado de Tailscale. Repite la vista previa"; return 1; }
+  [[ ! -L "$BACKUP_ROOT" ]] &&
+    ( umask 077; mkdir -p -- "$BACKUP_ROOT" && mkdir -- "$backup" &&
+      printf '%s\n' "$tsip" > "$backup/node" ) || return 1
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  trap 'rc=$?; trap "" INT TERM HUP; if (( rc != 0 )); then tailscale_restore "$backup"; fi; exit "$rc"' EXIT
+
+  if [[ "$corp" == true ]]; then
+    printf '%s\n' "$corp" > "$backup/dns.before" &&
+      sync -f "$backup" &&
+      tailscale set --accept-dns=false || return 1
+    prefs=$(tailscale_local_prefs) && [[ "${prefs%% *}" == false ]] || return 1
+  fi
+
+  if (( enable_forward )); then
+    [[ $(sysctl -n net.ipv4.ip_forward) == "$v4" &&
+       $(sysctl -n net.ipv6.conf.all.forwarding) == "$v6" ]] || return 1
+    printf '%s\n' 'net.ipv4.ip_forward = 1' 'net.ipv6.conf.all.forwarding = 1' > "$backup/sysctl" &&
+      printf '%s %s\n' "$v4" "$v6" > "$backup/forward.before" &&
+      sync -f "$backup" &&
+      ( set -o noclobber; cat "$backup/sysctl" > "$TS_FORWARD_CONF" ) &&
+      tailscale_set_forwarding 1 1 || return 1
+  fi
+
+  if [[ -n "$gro" ]]; then
+    [[ $(network_default_ipv4) == "$route" &&
+       $(tailscale_gro_state "$dev") == "$gro" ]] || return 1
+    cat > "$backup/unit" <<EOF
 [Unit]
-Description=UDP GRO forwarding para Tailscale (exit node / subnet router)
+Description=UDP GRO forwarding para Tailscale
 After=network-online.target
 Wants=network-online.target
 
@@ -2898,43 +3374,16 @@ ExecStart=$ethbin -K $dev rx-udp-gro-forwarding on rx-gro-list off
 [Install]
 WantedBy=multi-user.target
 EOF
-        systemctl daemon-reload
-        systemctl enable --now tailscale-udp-gro.service >/dev/null 2>&1 \
-          && ok "Se reaplica en cada arranque"
-      else
-        warn "Tu tarjeta o su driver no soporta estos ajustes"
-      fi
-    fi
+    [[ -s "$backup/unit" ]] &&
+      printf '%s %s\n' "$dev" "$gro" > "$backup/gro.before" &&
+      sync -f "$backup" &&
+      ( set -o noclobber; cat "$backup/unit" > "$TS_GRO_UNIT" ) &&
+      systemctl daemon-reload && systemctl enable --now "${TS_GRO_UNIT##*/}" &&
+      systemctl is-enabled --quiet "${TS_GRO_UNIT##*/}" &&
+      [[ $(tailscale_gro_state "$dev") == "on off" ]] || return 1
   fi
-
-  # ── 3. Reenvío IP para exit node / subnet router ──
-  if tailscale status 2>/dev/null | grep -q 'offers exit node' \
-     || tailscale debug prefs 2>/dev/null | grep -qE '"AdvertiseRoutes": \[[^]]'; then
-    cat > /etc/sysctl.d/99-tailscale.conf <<'EOF'
-# Necesario para hacer de exit node o subnet router
-net.ipv4.ip_forward = 1
-net.ipv6.conf.all.forwarding = 1
-EOF
-    sysctl -q --system 2>/dev/null || true
-    ok "Reenvío IP activado (ip_forward=$(sysctl -n net.ipv4.ip_forward))"
-  fi
-
-  # ── 4. Que el filtro atienda al tailnet ──
-  echo
-  if [[ "$ENGINE" == adguard ]]; then
-    check_adguard_tailnet "$tsip"
-  else
-    check_pihole_tailnet
-  fi
-
-  echo
-  info "Para usar $(engine_name) fuera de casa, en login.tailscale.com/admin/dns:"
-  echo "    · Nameserver global: ${tsip:-<IP del tailnet>}"
-  echo "    · Marca «Override local DNS»"
-  warn "Eso hace que tus equipos dependan de esta máquina SIEMPRE, también con"
-  warn "datos móviles. Si se apaga, se quedan sin DNS en cualquier sitio."
-  pause
-}
+  ok "Ajustes comprobados. Usa REVERTIR en esta opción para restaurar la copia"
+)
 
 check_adguard_tailnet() {
   local tsip="$1" tsip6 hosts host raw covers=0 wildcard=0
@@ -2959,7 +3408,7 @@ check_adguard_tailnet() {
   if (( wildcard && IS_VPS )) && ! fw_active; then
     err "AdGuard escucha en todas las direcciones de una máquina pública ($PLATFORM) sin cortafuegos."
     warn "Si el puerto $PIHOLE_PORT está abierto, puede actuar como resolver DNS abierto."
-    if yes_no "¿Protejo el DNS con el cortafuegos de Nexo?"; then install_firewall; fi
+    info "Comprueba el acceso de rescate y prueba el cortafuegos con sudo menu firewall"
   fi
   if (( covers )); then
     ok "AdGuard está configurado para atender al tailnet"
@@ -2970,31 +3419,16 @@ check_adguard_tailnet() {
 }
 
 check_pihole_tailnet() {
-  local lm; lm=$(ph_get dns.listeningMode)
+  local lm
+  lm=$(ph_get dns.listeningMode) || lm=""
   if [[ "$lm" == "ALL" ]]; then
-    ok "Pi-hole escucha en todas las interfaces: el tailnet llega"
-    # ALL significa "respondo a quien sea". En casa, detrás del router, da
-    # igual. En una VPS con IP pública eso es un resolver abierto: se usa para
-    # amplificar DDoS y termina con la máquina suspendida por abuso.
+    info "Pi-hole tiene listeningMode=ALL. Revisa el acceso desde el tailnet y la LAN."
     if (( IS_VPS )) && ! fw_active; then
-      echo
-      err "Pero esto es una máquina pública ($PLATFORM) y no hay cortafuegos."
-      warn "Con listeningMode=ALL y el 53 abierto eres un resolver DNS abierto."
-      yes_no "¿Cierro el DNS a internet dejando pasar solo el tailnet?" \
-        && install_firewall
+      warn "Pi-hole puede aceptar consultas externas desde esta máquina pública"
     fi
   elif [[ -n "$lm" ]]; then
-    warn "Pi-hole en listeningMode=$lm: los equipos del tailnet NO podrán usarlo"
-    if (( IS_VPS )) && ! fw_active; then
-      warn "Ojo: esta máquina es pública ($PLATFORM). Poner ALL sin cortafuegos"
-      warn "la convierte en un resolver abierto. Primero pon el cortafuegos"
-      warn "(panel → Seguridad) y luego vuelve aquí."
-      err "No se activa ALL en una máquina pública sin la protección del DNS"
-    else
-      yes_no "¿Lo pongo en ALL?" && { ph_set dns.listeningMode ALL; systemctl restart pihole-FTL; }
-    fi
+    info "Pi-hole tiene listeningMode=$lm. Comprueba el acceso del tailnet desde otro nodo."
   fi
-
 }
 
 # ═══════════════════════════════════════════════════════ AJUSTES DE RED ════════
@@ -3297,12 +3731,13 @@ dns_add_adguard_lists() {
   local target staged snapshot validation_dir entry url name result
   local -a added_names=()
   staged="$txn_dir/adguard-lists.yaml"
+  backup_begin_stop "$txn_dir" || return 1
   dns_touch_service "$AGH_SVC"
   systemctl stop "$AGH_SVC" || return 1
   target=$(realpath -e -- "$AGH_YAML") || return 1
   # AdGuard puede escribir ajustes al detenerse. Conserva esa versión.
   snapshot="$txn_dir/${AGH_YAML##*/}"
-  cp -p -- "$target" "$snapshot" && cp -p -- "$snapshot" "$staged" || return 1
+  backup_after_stop "$txn_dir" "$AGH_YAML" && cp -p -- "$snapshot" "$staged" || return 1
   for entry in "$@"; do
     url="${entry%%|*}"; name="${entry##*|}"
     result=0
@@ -3522,7 +3957,7 @@ show_status() {
   echo "  IP       : $LISTEN_IP     ${EC}${EN}${NC} ${EVER}"
   echo "  Puertos  : ${EC}${EN}${NC} $PIHOLE_PORT · ${UB}Unbound${NC} $UNBOUND_PORT · Web $WEB_PORT"
   if [[ "$ENGINE" == adguard ]] && (( ! AGH_READY )); then
-    echo "  ${YEL}!${NC} AdGuard sin terminar el asistente: http://$LISTEN_IP:3000"
+    echo "  ${YEL}!${NC} AdGuard sin terminar el asistente. Revisa la opción 18 y el túnel SSH"
   fi
   echo
   local s col
@@ -3676,7 +4111,8 @@ health_check() {
   fi
 
   echo
-  (( fails == 0 )) && ok "Todo correcto" || err "$fails prueba(s) fallidas"
+  (( fails == 0 )) && ok "Pruebas DNS correctas" || err "$fails prueba(s) fallidas"
+  info "Para revisar el cortafuegos y SSH, ejecuta sudo menu audit"
   pause
   (( fails == 0 ))
 }
@@ -4103,10 +4539,11 @@ dns_restore_engine_backup() {
     install_firewall_quiet prepare || return 1
     FW_PENDING_TCP=""; FW_PENDING_UDP=""
   fi
+  if [[ -f "$target" ]]; then backup_begin_stop "$txn_dir" || return 1; fi
   dns_touch_service "$svc"
   systemctl stop "$svc" || return 1
   if [[ -f "$target" ]]; then
-    cp -p -- "$target" "$txn_dir/${target##*/}" || return 1
+    backup_after_stop "$txn_dir" "$target" || return 1
   fi
   dns_touch_service "$svc" "$target"
   target=$(realpath -m -- "$target") && fw_replace_file "$src" "$target" || return 1
@@ -4148,6 +4585,14 @@ print(f"{dns}\t{web}")
 PY
 }
 
+# La copia de Unbound sigue siendo útil si AdGuard nunca se detuvo.
+backup_engine_available() {
+  local folder="$1" engine_file="$2"
+  [[ ! -e "$folder/.capturing" && ! -L "$folder/.capturing" &&
+     -f "$folder/$engine_file" && ! -L "$folder/$engine_file" &&
+     -f "$folder/${CONF##*/}" && ! -L "$folder/${CONF##*/}" ]]
+}
+
 backups_menu() {
   clear_screen; step "Copias de seguridad"
   local -a list=()
@@ -4155,11 +4600,12 @@ backups_menu() {
   if [[ "$ENGINE" == adguard ]]; then engine_file="${AGH_YAML##*/}"; else engine_file="${PIHOLE_TOML##*/}"; fi
   while IFS= read -r -d '' entry; do
     folder="$BACKUP_ROOT/$entry"
+    # Restaurar solo el filtro de un cambio de IP descoordinaría la red.
+    [[ ! -e "$folder/network-profile" && ! -e "$folder/.pending" ]] || continue
     label=""
     unbound="$folder/${UNBOUND_CONF##*/}"
     if [[ -f "$unbound" && ! -L "$unbound" ]]; then label="Unbound"; fi
-    if [[ -f "$folder/$engine_file" && ! -L "$folder/$engine_file" &&
-          -f "$folder/${CONF##*/}" && ! -L "$folder/${CONF##*/}" ]]; then
+    if backup_engine_available "$folder" "$engine_file"; then
       label="${label:+$label, }$(engine_name)"
     fi
     [[ -n "$label" ]] || continue
@@ -4174,10 +4620,15 @@ backups_menu() {
   selected=$(ask "Selecciona una copia:")
   [[ "$selected" =~ ^[0-9]{1,2}$ ]] && (( 10#$selected >= 1 && 10#$selected <= ${#list[@]} )) || return 0
   folder=${list[$((10#$selected-1))]}
+  if [[ -e "$folder/.nexo-v2" || -L "$folder/.nexo-v2" || -e "$folder/.previous" ||
+        -s "$folder/.nexo-dns-backup" || -L "$folder/.nexo-dns-backup" ]]; then
+    backup_valid "$folder" || { err "Falló la verificación de integridad de la copia"; pause; return 1; }
+  else
+    warn "Copia anterior sin huellas. Verifica su procedencia antes de restaurar"
+  fi
   unbound="$folder/${UNBOUND_CONF##*/}"
   [[ ! -f "$unbound" || -L "$unbound" ]] || echo "    1) Restaurar Unbound"
-  if [[ -f "$folder/$engine_file" && ! -L "$folder/$engine_file" &&
-        -f "$folder/${CONF##*/}" && ! -L "$folder/${CONF##*/}" ]]; then
+  if backup_engine_available "$folder" "$engine_file"; then
     printf '    2) Restaurar %s y ajustes de Nexo\n' "$(engine_name)"
   fi
   echo "    0) Volver"
@@ -4192,6 +4643,7 @@ backups_menu() {
       dns_transaction "unbound $(engine_svc)" dns_change_unbound "$((10#$port))" "$unbound" || result=$?
       ;;
     2)
+      backup_engine_available "$folder" "$engine_file" || return 1
       yes_no "¿Restaurar $(engine_name) y los ajustes de Nexo?" || return 0
       dns_transaction "$(engine_svc)" dns_restore_engine_backup "$folder" || result=$?
       ;;
@@ -4219,6 +4671,66 @@ audit_record() {
       *) info "$message" ;;
     esac
   fi
+}
+
+# Examina las reglas de descarte que genera Nexo. Una coincidencia de puertos
+# no demuestra el recorrido de los paquetes ni el orden de todas las reglas.
+audit_firewall_rules() {
+  local rules
+  if ! rules=$(nft -nn list chain inet nexo_dns input 2>/dev/null) || [[ -z "$rules" ]]; then
+    audit_record firewall_rules unknown "No se pudo leer la cadena de entrada de Nexo"
+    return
+  fi
+  if ! grep -Eq 'type filter hook input ' <<<"$rules"; then
+    audit_record firewall_rules fail "Falta la cadena de entrada de Nexo con su hook"
+    return
+  fi
+  local FW_TCP="" FW_UDP="" FW_EXTRA=""
+  if ! engine_fw_ports >/dev/null 2>&1; then
+    audit_record firewall_rules unknown "No se pudieron determinar los puertos que debe proteger Nexo"
+    return
+  fi
+  local missing
+  missing=$(awk -v tcp="$FW_TCP" -v udp="$FW_UDP" '
+    function required(proto,ports,    i,n,a) {
+      n=split(ports,a,",")
+      for(i=1;i<=n;i++) if (!found[proto,a[i]]) print proto "/" a[i]
+    }
+    $1 ~ /^(tcp|udp)$/ && $2=="dport" && $NF=="drop" {
+      proto=$1
+      sub(/^[[:space:]]*(tcp|udp)[[:space:]]+dport[[:space:]]+/, "")
+      sub(/[[:space:]]+(counter.*|drop)$/, "")
+      gsub(/[{}[:space:]]/,"")
+      n=split($0,ports,",")
+      for(i=1;i<=n;i++) if (ports[i] ~ /^[0-9]+$/) found[proto,ports[i]]=1
+    }
+    END {required("tcp",tcp); required("udp",udp)}
+  ' <<<"$rules") || { audit_record firewall_rules unknown "Error al leer reglas"; return; }
+  if [[ -n "$missing" ]]; then
+    audit_record firewall_rules fail "Faltan descartes de Nexo para $(paste -sd, <<<"$missing")"
+  else
+    audit_record firewall_rules pass "La cadena de Nexo contiene los descartes de puertos esperados"
+  fi
+}
+
+audit_adguard_http() {
+  local result
+  # Incluir proxies aunque el propio proceso solo escuche en localhost.
+  result=$(awk -v port="$WEB_PORT" '
+    $1=="tcp" {
+      n=split($5,a,":")
+      if (a[n]!=port) next
+      host=$5; sub(/:[0-9]+$/, "", host)
+      if (host!="127.0.0.1" && host!="[::1]" && host!="::1") outside=1
+      else if (index($0,"\"AdGuardHome\",pid=")) local_web=1
+    }
+    END {print outside ? "warn" : (local_web ? "pass" : "unknown")}
+  ' <<<"$1") || result=unknown
+  case "$result" in
+    warn) audit_record adguard_http warn "Escucha fuera de localhost en el puerto web de AdGuard ($WEB_PORT). Revisa el proxy y el cifrado" ;;
+    pass) audit_record adguard_http pass "Solo se observa escucha local en el puerto HTTP de AdGuard" ;;
+    *) audit_record adguard_http unknown "Escucha web de AdGuard sin verificar" ;;
+  esac
 }
 
 security_audit() {
@@ -4251,6 +4763,7 @@ security_audit() {
     audit_record unbound_config pass "Configuración de Unbound limitada a loopback" quiet
   fi
   sockets=$(ss -tulpnH 2>/dev/null) || sockets=""
+  if [[ "$ENGINE" == adguard ]]; then audit_adguard_http "$sockets"; fi
   sockets=$(awk '$0 ~ /"unbound",pid=/ && $1 ~ /^(tcp|udp)$/ {print $1, $5}' <<<"$sockets")
   outside=$(awk 'NF >= 2 && $2 !~ /^(127[.]0[.]0[.]1|\[::1\]|::1):[0-9]+$/ {print $1 " " $2}' <<<"$sockets")
   if [[ -n "$outside" ]]; then
@@ -4260,8 +4773,20 @@ security_audit() {
   else
     audit_record unbound_sockets pass "Sockets TCP y UDP de Unbound limitados a loopback"
   fi
+  value=$(dns_pending)
+  if [[ -n "$value" ]]; then
+    if [[ -e "$BACKUP_ROOT/$value/network-profile" ]]; then
+      audit_record dns_pending warn "Cambio de IP en curso o interrumpido. Revisa NetworkManager y la copia $value desde consola"
+    else
+      audit_record dns_pending warn "Cambio en curso o interrumpido. Revisa las copias pendientes desde consola: $value"
+    fi
+  fi
+  if [[ -L "$FW_GUARD" || -e "$FW_GUARD" ]]; then
+    audit_record firewall_pending warn "Cambio de cortafuegos pendiente. Revisa la confirmación o el retorno"
+  fi
   if fw_active; then
     audit_record firewall_loaded pass "Tabla de firewall propia cargada"
+    audit_firewall_rules
     if systemctl is-enabled --quiet nexo-dns-firewall.service; then
       audit_record firewall_startup pass "Carga al arrancar habilitada"
     else audit_record firewall_startup warn "El firewall no está habilitado al arrancar"; fi
@@ -4274,16 +4799,32 @@ security_audit() {
       *) audit_record firewall_trust unknown "No se pudo comparar la confianza del firewall con la política" ;;
     esac
     audit_record firewall_coverage warn "Presencia de tabla no demuestra cobertura: revisa HTTPS y prueba desde otra red"
-  else audit_record firewall_loaded fail "No hay firewall propio de DNS cargado"; fi
+  elif value=$(nft list tables 2>/dev/null) && ! grep -Eq '^table inet nexo_dns[[:space:]]*$' <<<"$value"; then
+    audit_record firewall_loaded fail "No se encontró la tabla de Nexo. Revisa las demás protecciones de red"
+  else
+    audit_record firewall_loaded unknown "No se pudo verificar la tabla de Nexo"
+  fi
   if need sshd; then
     value=$(sshd -T 2>/dev/null) || value=""
     if grep -q '^passwordauthentication yes$' <<<"$value"; then
       audit_record ssh_password warn "SSH permite contraseñas: migra a claves probadas antes de restringirlo"
     fi
-    if grep -q '^permitrootlogin yes$' <<<"$value"; then
-      audit_record ssh_root warn "SSH permite acceso directo de root"
+    if grep -q '^kbdinteractiveauthentication yes$' <<<"$value"; then
+      audit_record ssh_interactive warn "SSH admite autenticación interactiva. Revisa PAM y el segundo factor"
     fi
-    [[ -n "$value" ]] || audit_record ssh_config warn "No se pudo verificar SSH"
+    if grep -q '^pubkeyauthentication no$' <<<"$value"; then
+      audit_record ssh_pubkey warn "SSH tiene deshabilitado el acceso con clave pública"
+    fi
+    if grep -Eq '^permitrootlogin (yes|without-password|prohibit-password|forced-commands-only)$' <<<"$value"; then
+      audit_record ssh_root warn "SSH no deshabilita por completo el acceso de root. Revisa las claves y restricciones aplicables"
+    fi
+    if [[ -z "$value" ]]; then
+      audit_record ssh_config warn "No se pudo verificar SSH"
+    else
+      audit_record ssh_scope info "Configuración general de sshd. Comprueba las reglas Match para la sesión y prueba otra conexión por clave"
+    fi
+  else
+    audit_record ssh_config unknown "No se encontró sshd para comprobar la configuración"
   fi
   if need apt; then
     value=$(apt list --upgradable 2>/dev/null | awk 'NR>1{n++} END{print n+0}')
@@ -5143,10 +5684,10 @@ panel() {
       fi
     fi
     bsep
-    sec "$I_EST" "$GRN" "ESTADO"
+    sec "$I_EST" "$GRN" "ESTADO · CONSULTAS"
     menu_items "$(mi 1 'Ver estado')" "$(mi 2 'Chequeo real')"
     bsep
-    sec "$I_CFG" "$(engine_color)" "DNS"
+    sec "$I_CFG" "$(engine_color)" "DNS · AJUSTES"
     menu_items "$(mi 3 'Puerto Unbound' "$UNBOUND_PORT")" \
                "$(mi 4 "Puerto $ESHORT" "$PIHOLE_PORT")" \
                "$(mi 5 'Puerto web' "$WEB_PORT")" \
@@ -5156,7 +5697,7 @@ panel() {
                "$(mi 9 'Precalentar caché')"
     bsep
     sec "$I_SEC" "$YEL" "SEGURIDAD"
-    menu_items "$(mi 10 'Exposición y cortafuegos')"
+    menu_items "$(mi 10 'Auditoría y cortafuegos')"
     bsep
     sec "$I_TS" "$TS" "TAILSCALE"
     menu_items "$(mi 11 'Instalar')" "$(mi 12 'Optimizar')"
@@ -5190,7 +5731,10 @@ panel() {
       11) install_tailscale ;;
       12) optimize_tailscale ;;
       13) network_tuning ;;
-      14) clear_screen; step "Reiniciando"
+      14) clear_screen
+          warn "Reiniciar Unbound y $ESHORT interrumpe temporalmente el DNS"
+          yes_no "¿Reiniciar ambos servicios?" || { info "Cancelado"; continue; }
+          step "Reiniciando"
           systemctl restart unbound && ok "Unbound" || err "Unbound"
           sleep 1
           systemctl restart "$ESVC" && ok "$ESHORT" || err "$ESHORT"
@@ -5238,6 +5782,7 @@ case "$COMMAND" in
       else err "Uso: firewall [--timeout 60..900]"; exit 2; fi
     fi
     ;;
+  recover) [[ $# == 2 ]] || { err "Uso: sudo menu recover ID"; exit 2; } ;;
   install|install-menu|health|security|engine|panel) ;;
   *) err "Orden desconocida: $COMMAND"; sed -n '2,32p' "$0"; exit 1 ;;
 esac
@@ -5247,7 +5792,7 @@ else require_root "$COMMAND"; fi
 case "$COMMAND" in
   # `engine` para y arranca servicios y reescribe la config: toma el bloqueo
   # igual que los demás, para que no se cruce con una instalación en curso.
-  install|install-menu|optimize|perf|firewall|engine|panel) acquire_lock ;;
+  install|install-menu|optimize|perf|firewall|engine|panel|recover) acquire_lock ;;
 esac
 if [[ "$COMMAND" == install-menu ]]; then
   install_menu_shortcuts /usr/local/bin "${BASH_SOURCE[0]}"
@@ -5261,6 +5806,7 @@ case "$COMMAND" in
   install)  do_install ;;
   status)   if (( diagnostic_json )); then status_json; else show_status; fi ;;
   health)   health_check ;;
+  recover)  dns_recover "$2" ;;
   audit)    if (( diagnostic_json )); then security_audit --json; else security_audit; fi ;;
   perf)     pihole_perf_diagnostic "$PERF_SECONDS" ;;
   optimize) do_optimize ;;

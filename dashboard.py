@@ -33,6 +33,7 @@ import urllib.parse
 import socket
 import threading
 import stat
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -248,6 +249,41 @@ def read_nexo_status():
     return data
 
 
+def read_nexo_audit(active_engine):
+    """Conservar solo estados comprobados. El código 1 también puede traer un informe."""
+    if not menu_supports_status_json():
+        return None
+    try:
+        result = subprocess.run(SUDO + [NEXO_MENU, "audit", "--json"],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=10, check=False)
+        if result.returncode not in (0, 1) or len(result.stdout) > 16384:
+            return None
+        data = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+        return None
+    if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
+            or data["schema_version"] != 1 or data.get("engine") != active_engine):
+        return None
+    checks, summary = data.get("checks"), data.get("summary")
+    required = {"dns_services", "dns_resolution", "unbound_config", "unbound_sockets",
+                "firewall_loaded", "external_checks"}
+    if not isinstance(checks, dict) or not required.issubset(checks) or not isinstance(summary, dict):
+        return None
+    states = {}
+    for key, item in checks.items():
+        if (not isinstance(item, dict) or not isinstance(item.get("message"), str)
+                or item.get("state") not in ("pass", "fail", "warn", "info", "unknown")):
+            return None
+        states[key] = item["state"]
+    for key, state in (("failures", "fail"), ("warnings", "warn")):
+        if type(summary.get(key)) is not int or summary[key] != list(states.values()).count(state):
+            return None
+    if bool(result.returncode) != bool(summary["failures"]):
+        return None
+    return states
+
+
 def service_active(name):
     return run(SUDO + ["systemctl", "is-active", name]).strip() == "active"
 
@@ -278,6 +314,10 @@ def public_ipv4(value):
 
 
 def dns_reply(name, server, port, *flags):
+    return dns_probe(name, server, port, *flags)[:3]
+
+
+def dns_probe(name, server, port, *flags):
     cmd = ["dig", "-r", "+noall", "+comments", "+answer", "+time=2",
            "+tries=1", "-q", name, "-t", "A", "@{}".format(server), *flags]
     if port:
@@ -291,7 +331,13 @@ def dns_reply(name, server, port, *flags):
             address = public_ipv4(answer[1])
             if address:
                 break
-    return status[1] if status else None, flags_line[1].split() if flags_line else [], address
+    elapsed = re.search(r"^;; Query time: ([0-9]{1,5}) msec\s*$", output, re.M)
+    return (status[1] if status else None, flags_line[1].split() if flags_line else [],
+            address, int(elapsed[1]) if elapsed and address else None)
+
+
+def dns_latency(port):
+    return dns_probe("google.com", "127.0.0.1", port, "+stats")[3]
 
 
 def dig_test(server, port=""):
@@ -392,6 +438,32 @@ def listening_sockets():
     return sockets
 
 
+def verify_dns_port(sockets, port, owner):
+    """¿Atiende el proceso por TCP y UDP en la IPv4 que consulta el panel?"""
+    if not sockets:
+        return None
+    confirmed, uncertain = set(), set()
+    for protocol, host, number, process in sockets:
+        if number != port or host not in ("127.0.0.1", "0.0.0.0", "*"):
+            continue
+        if host != "127.0.0.1" and owner == "unbound":
+            continue
+        names = re.findall(r'\("([^"]+)",pid=\d+,', process)
+        if names and owner not in names:
+            if host == "*":
+                continue  # Puede ser una escucha solo IPv6.
+            return False
+        if host == "*":
+            uncertain.add(protocol)
+        elif set(names) != {owner}:
+            return None
+        else:
+            confirmed.add(protocol)
+    if not {"tcp", "udp"} <= confirmed | uncertain:
+        return False
+    return True if confirmed == {"tcp", "udp"} else None
+
+
 def verify_unbound_listening(uport, sockets):
     # checkconf también carga los includes. ss contrasta lo que realmente abrió el proceso.
     interfaces = run(SUDO + ["unbound-checkconf", "-o", "interface"]).split()
@@ -414,10 +486,12 @@ def verify_unbound_listening(uport, sockets):
     return None
 
 
-def agh_client_count():
-    now = datetime.now(timezone.utc)
+def agh_query_metrics(now):
+    """Agregados de los registros persistidos que cubre la lectura acotada."""
     cutoff = now - timedelta(days=1)
     ips = set()
+    queries = blocked = 0
+    blocked_known = True
     found, incomplete = False, False
     for path in (AGH_LOG, AGH_LOG + ".1"):
         try:
@@ -425,13 +499,14 @@ def agh_client_count():
                 end = source.seek(0, os.SEEK_END)
                 offset = max(0, end - AGH_TAIL_BYTES)
                 source.seek(max(0, offset - 1))
-                tail = source.read(end - offset + bool(offset))
+                boundary = source.read(1) if offset else b"\n"
+                tail = source.read(end - offset)
         except FileNotFoundError:
             continue
         except OSError:
-            return "?"
+            return "?", "?", "?"
         found = True
-        if offset:
+        if boundary != b"\n":
             # Descarta solo la primera línea si quedó cortada por el seek.
             _, _, tail = tail.partition(b"\n")
         covers_cutoff = False
@@ -450,15 +525,26 @@ def agh_client_count():
                 if when < cutoff:
                     covers_cutoff = True
                 elif when <= now:
-                    ip = item["IP"]
+                    queries += 1
+                    result = item.get("Result")
+                    # AdGuard omite el booleano falso (omitempty) en Result.
+                    filtered = result.get("IsFiltered", False) if isinstance(result, dict) else None
+                    blocked_known &= type(filtered) is bool
+                    blocked += filtered is True
+                    ip = item.get("IP")
                     if isinstance(ip, str):
                         ips.add(ipaddress.ip_address(ip))
             except (KeyError, TypeError, ValueError, RecursionError):
                 continue
         incomplete |= bool(offset) and not covers_cutoff
     if not found:
-        return "?"
-    return "{}{}".format(len(ips), "+" if incomplete else "")
+        return "?", "?", "?"
+    suffix = "+" if incomplete else ""
+    return f"{len(ips)}{suffix}", f"{queries}{suffix}", f"{blocked}{suffix}" if blocked_known else "?"
+
+
+def agh_client_count():
+    return agh_query_metrics(datetime.now(timezone.utc))[0]
 
 def clients_24h(active_engine=None):
     """Cuantos clientes usan de verdad este DNS. Si son muy pocos, casi seguro
@@ -484,13 +570,10 @@ def verify(active_engine=None, pport=None, uport=None):
                   "/etc/unbound/root.hints")
     )
     sockets = listening_sockets()
-    tcp_ports = {port for protocol, _, port, _ in sockets if protocol == "tcp"}
-    udp_ports = {port for protocol, _, port, _ in sockets if protocol == "udp"}
-    listening_ports = tcp_ports & udp_ports
     filtro = "AdGuard" if active_engine == "adguard" else "Pi-hole"
     return {
-        "Puerto {} ({})".format(pport, filtro): pport in listening_ports,
-        "Puerto {} (Unbound)".format(uport): uport in listening_ports,
+        "Puerto {} ({})".format(pport, filtro): verify_dns_port(sockets, pport, engine_svc(active_engine)),
+        "Puerto {} (Unbound)".format(uport): verify_dns_port(sockets, uport, "unbound"),
         "Unbound solo en localhost": verify_unbound_listening(uport, sockets),
         "Upstream = Unbound": verify_upstream(uport, active_engine),
         "DNSSEC rechaza firmas rotas": verify_dnssec(uport),
@@ -521,7 +604,7 @@ def restart():
             os.close(lock_fd)
 
 # --- Recoleccion de datos ---
-def collect():
+def collect(for_snapshot=False):
     status = read_nexo_status()
     if status is not None:
         active_engine = status["engine"]
@@ -538,7 +621,7 @@ def collect():
         unbound_active = service_active("unbound")
         dns_filter = dig_test("127.0.0.1", pport)
         dns_unbound = dig_test("127.0.0.1", uport)
-    return {
+    data = {
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "engine": active_engine,
         "engine_label": engine_label(active_engine),
@@ -550,10 +633,191 @@ def collect():
         "dns_pihole": dns_filter,
         "dns_unbound": dns_unbound,
         "gravity": count_gravity(active_engine),
-        "clients": clients_24h(active_engine),
         "adlists": list_adlists(active_engine),
         "verify": verify(active_engine, pport, uport),
     }
+    if for_snapshot and active_engine == "adguard":
+        data["clients"], data["queries"], data["blocked"] = agh_query_metrics(datetime.now(timezone.utc))
+    else:
+        data["clients"] = clients_24h(active_engine)
+    if for_snapshot:
+        data["filter_latency_ms"] = dns_latency(pport)
+        data["unbound_latency_ms"] = dns_latency(uport)
+        loaded = run(["systemctl", "show", "tailscaled.service", "-p", "LoadState", "--value"])
+        if loaded == "loaded":
+            data["tailscaled"] = run(["systemctl", "show", "tailscaled.service", "-p", "ActiveState", "--value"])
+        data["backups"] = local_backup_count()
+    return data
+
+
+def local_backup_count(root="/var/backups/nexo-dns"):
+    """Cuenta marcas regulares sin abrir configuraciones ni seguir enlaces."""
+    try:
+        if not stat.S_ISDIR(os.lstat(root).st_mode):
+            return None
+        with os.scandir(root) as items:
+            count = 0
+            for item in items:
+                if (not re.fullmatch(r"[0-9]{8}-[0-9]{6}\.[a-zA-Z0-9]{6}", item.name)
+                        or not item.is_dir(follow_symlinks=False)):
+                    continue
+                try:
+                    marker = os.lstat(os.path.join(item.path, ".nexo-dns-backup"))
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(marker.st_mode):
+                    count += 1
+            return count
+    except OSError:
+        return None
+
+
+# El recolector comparte valores de un esquema fijo con el proceso web.
+AUDIT_CHECK_IDS = frozenset((
+    "dns_services", "dns_resolution", "unbound_config", "unbound_sockets", "firewall_loaded",
+    "firewall_pending", "firewall_startup", "firewall_trust", "firewall_coverage", "ssh_password",
+    "ssh_root", "ssh_config", "package_updates", "external_checks",
+    "firewall_rules", "adguard_http", "ssh_interactive", "ssh_pubkey", "ssh_scope", "dns_pending",
+))
+AUDIT_STATES = ("pass", "fail", "warn", "info", "unknown")
+STATUS_MAX_AGE = 300
+AUDIT_MAX_AGE = 3600
+HISTORY_LIMIT = 30
+
+
+def latency_history(current, previous):
+    same = previous and all(previous.get(k) == current[k] for k in ("engine", "filter_port", "unbound_port"))
+    history = previous.get("history", []) if same else []
+    return history[1-HISTORY_LIMIT:] + [[current["filter_latency_ms"], current["unbound_latency_ms"]]]
+
+
+def filter_percent(total, filtered):
+    if not all(re.fullmatch(r"[0-9]{1,18}", str(n)) for n in (total, filtered)):
+        return ""
+    if not 0 <= int(filtered) <= int(total) or not int(total):
+        return ""
+    return f"{100 * int(filtered) / int(total):.1f} %".replace(".", ",")
+
+
+def panel_data(data):
+    active_engine = data["engine"]
+    if active_engine not in ("adguard", "pihole"):
+        raise ValueError("Motor no válido")
+    clean = {"engine": active_engine}
+    for key in ("filter_port", "unbound_port"):
+        port = str(data[key])
+        if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+            raise ValueError("Puerto no válido")
+        clean[key] = port
+    for key in ("pihole", "unbound", "dns_pihole", "dns_unbound"):
+        clean[key] = bool(data[key])
+    for key in ("gravity", "clients", "queries", "blocked"):
+        value = str(data.get(key, "?"))
+        clean[key] = value if re.fullmatch(r"[0-9]{1,18}\+?", value) else "?"
+    for key in ("filter_latency_ms", "unbound_latency_ms"):
+        value = data.get(key)
+        clean[key] = value if type(value) is int and 0 <= value <= 99999 else None
+    series = data.get("history", [])
+    clean["history"] = series if (
+        isinstance(series, list) and len(series) <= HISTORY_LIMIT and
+        all(isinstance(pair, list) and len(pair) == 2 and
+            all(v is None or type(v) is int and 0 <= v <= 99999 for v in pair) for pair in series)
+    ) else []
+    daemon = data.get("tailscaled")
+    clean["tailscaled"] = daemon if daemon in ("active", "inactive", "failed") else None
+    backups = data.get("backups")
+    clean["backups"] = backups if type(backups) is int and 0 <= backups <= 999999 else None
+    rules = data.get("adlists")
+    count = len(rules) if isinstance(rules, list) else data.get("list_count")
+    clean["list_count"] = count if type(count) is int and 0 <= count <= 999999 else None
+    labels = (
+        f"Puerto {clean['filter_port']} ({'AdGuard' if active_engine == 'adguard' else 'Pi-hole'})",
+        f"Puerto {clean['unbound_port']} (Unbound)", "Unbound solo en localhost",
+        "Upstream = Unbound", "DNSSEC rechaza firmas rotas", "Root hints",
+    )
+    checks = data["verify"]
+    clean["verify"] = {key: checks.get(key) if type(checks.get(key)) is bool else None for key in labels}
+    return clean
+
+
+def trusted_snapshot_directory(path):
+    parent = os.path.dirname(os.path.abspath(path))
+    while True:
+        info = os.lstat(parent)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            return False
+        next_parent = os.path.dirname(parent)
+        if parent == next_parent:
+            return True
+        parent = next_parent
+
+
+def publish_panel_snapshot(path, data, *, audit=False):
+    """Publica un JSON completo en el mismo directorio, sin seguir el destino."""
+    if audit:
+        active_engine = data["engine"]
+        if active_engine not in ("adguard", "pihole"):
+            raise ValueError("Motor no válido")
+        states = {key if key in AUDIT_CHECK_IDS else f"other_{index}": state
+                  for index, (key, state) in enumerate(data["states"].items()) if state in AUDIT_STATES}
+        clean = {"engine": active_engine, "states": states}
+    else:
+        clean = panel_data(data)
+        previous, _ = read_panel_snapshot(path)
+        clean["history"] = latency_history(clean, previous)
+    parent = os.path.dirname(os.path.abspath(path))
+    fd, temporary = tempfile.mkstemp(prefix=".nexo-panel-", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            if os.name == "posix":
+                group = os.stat(parent).st_gid
+                if os.fstat(stream.fileno()).st_gid != group:
+                    os.fchown(stream.fileno(), -1, group)
+                os.fchmod(stream.fileno(), 0o640)
+            json.dump({"schema_version": 1, "created_at": int(time.time()), "data": clean}, stream)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def read_panel_snapshot(path, *, max_age=STATUS_MAX_AGE, active_engine=None):
+    try:
+        if not path:
+            return None, 0
+        path = os.path.abspath(path)
+        if not trusted_snapshot_directory(path):
+            return None, 0
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                return None, 0
+            raw = source.read(16385)
+        if len(raw) > 16384:
+            return None, 0
+        envelope = json.loads(raw)
+        created = envelope["created_at"]
+        if (type(envelope["schema_version"]) is not int or envelope["schema_version"] != 1
+                or type(created) is not int or not 0 <= int(time.time()) - created <= max_age):
+            return None, 0
+        data = envelope["data"]
+        age = int(time.time()) - created
+        if active_engine is not None:
+            states = data["states"]
+            if (data["engine"] != active_engine or not states or
+                    any(not (key in AUDIT_CHECK_IDS or re.fullmatch(r"other_[0-9]{1,4}", key))
+                        or value not in AUDIT_STATES for key, value in states.items())):
+                return None, 0
+            return states, age
+        clean = panel_data(data)
+        if data != clean or any(type(data[key]) is not bool for key in ("pihole", "unbound", "dns_pihole", "dns_unbound")):
+            return None, 0
+        clean.update(isolated=True, adlists=None, timestamp=datetime.fromtimestamp(created).strftime("%Y-%m-%d %H:%M:%S"))
+        return clean, age
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, RecursionError):
+        return None, 0
+
 
 # --- HTML / CSS ---
 CSS = """
@@ -589,11 +853,18 @@ section{padding:22px 24px}
 .mark{height:46px;width:36px;object-fit:contain}
 .wordmark{display:block;width:146px;max-width:100%;height:46px;object-fit:contain;object-position:left}
 .stats{border-top:1px solid var(--edge);margin-top:18px;padding-top:14px;display:grid;grid-template-columns:1fr 1.65fr;gap:12px}
+.stats.has-latency{grid-template-columns:repeat(3,minmax(0,1fr))}
+.trend{margin-top:16px;display:block;width:100%;height:58px;color:var(--accent)}
+.trend-label{font-size:12px;color:var(--muted);display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.metrics strong,.stats strong,.stats small{overflow-wrap:anywhere}
+.metrics .ratio{color:var(--accent,var(--ok));font-weight:600;white-space:nowrap}
+.summary-list .item{flex-wrap:wrap}
 strong{display:block;font-size:17px;font-weight:600;font-variant-numeric:tabular-nums}
 .ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
 .state{display:inline-flex;align-items:center;gap:7px;font-size:14px;font-weight:600;white-space:nowrap}
 .state:before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor}
 .metrics{display:grid;grid-template-columns:repeat(3,1fr);padding:18px 0;margin-bottom:18px}
+.metrics.has-queries{grid-template-columns:repeat(5,minmax(0,1fr))}
 .metrics div{padding:0 24px}
 .metrics div+div{border-left:1px solid var(--edge)}
 .metrics strong{font-size:26px;letter-spacing:-.6px}
@@ -604,6 +875,8 @@ strong{display:block;font-size:17px;font-weight:600;font-variant-numeric:tabular
 .list .item{display:block}
 .list small{display:block;margin-top:3px;font-size:13px}
 .hint{margin:0 0 18px;color:var(--warn)}
+.audit{margin-bottom:18px}.audit .row,.title{flex-wrap:wrap}
+.audit p{margin-top:8px}.audit ul{padding-left:20px;margin:8px 0}
 footer{flex-wrap:wrap;font-size:13px}
 details{margin:16px 0}summary{cursor:pointer;color:var(--warn)}details p{margin:12px 0}
 @media(max-width:760px){
@@ -611,6 +884,8 @@ main{padding:18px 14px}.grid{grid-template-columns:1fr;gap:12px}
 header,.intro{align-items:flex-start;flex-direction:column}.intro{margin:20px 0 14px}
 section{padding:17px}.metrics div{padding:0 12px}.metrics strong{font-size:20px}
 .metrics small{font-size:12px}h1{font-size:26px}.item{gap:8px}.wordmark{width:125px}
+.metrics.has-queries{grid-template-columns:repeat(3,minmax(0,1fr));row-gap:12px}
+.metrics.has-queries div:nth-child(4){border-left:0}
 .controls{gap:8px}.pair{gap:8px}.state{font-size:13px}
 }
 @media(max-width:390px){.metrics{display:block;padding:6px 16px}.metrics div{display:flex;align-items:center;justify-content:space-between;padding:5px 0}.metrics div+div{border:0}.service .row{flex-wrap:wrap}}
@@ -630,8 +905,72 @@ def metric(value):
     return text if re.fullmatch(r"[0-9]{1,18}\+", text) else "Sin datos"
 
 
-def render_html(data, age=0, refresh=None):
+def render_audit(states, age):
+    heading = '<h2>Auditoría de seguridad</h2>'
+    if age is None:
+        return (f'<div class="row">{heading}<a class="link" href="/?auditoria=1">Consultar auditoría</a></div>'
+                '<p>Las verificaciones DNS no incluyen el cortafuegos ni SSH.</p>')
+    if states is None:
+        return heading + '<p class="warn">Auditoría sin verificar. Consulta el menú local.</p>'
+    labels = {
+        "dns_services": "Servicios DNS", "dns_resolution": "Resolución DNS",
+        "unbound_config": "Configuración de Unbound", "unbound_sockets": "Escucha de Unbound",
+        "firewall_loaded": "Cortafuegos de Nexo · tabla propia",
+        "firewall_pending": "Cambio de cortafuegos pendiente",
+        "dns_pending": "Cambio de DNS o IP en curso o interrumpido",
+        "firewall_rules": "Reglas de descarte para los puertos de Nexo",
+        "adguard_http": "Alcance del puerto web de AdGuard y sus proxies",
+        "ssh_interactive": "SSH admite autenticación interactiva",
+        "ssh_pubkey": "SSH tiene deshabilitada la autenticación por clave",
+        "firewall_startup": "Inicio del cortafuegos", "firewall_trust": "Redes de confianza",
+        "firewall_coverage": "Comprobar la cobertura desde otra red",
+        "ssh_password": "SSH permite contraseñas", "ssh_root": "SSH no deshabilita por completo el acceso de root",
+        "ssh_config": "Configuración de SSH",
+    }
+    issues = []
+    totals = []
+    for state, singular, plural, css in (("fail", "fallo", "fallos", "bad"),
+                                         ("warn", "advertencia", "advertencias", "warn"),
+                                         ("unknown", "sin verificar", "sin verificar", "warn")):
+        keys = [key for key, value in states.items() if value == state]
+        if keys or state != "unknown":
+            totals.append(f'{len(keys)} {singular if len(keys) == 1 else plural}')
+        for key in keys:
+            label = labels.get(key, "Otra comprobación del menú")
+            issues.append(f'<li><span class="{css}">{singular.capitalize()}</span> · {label}</li>')
+    items = '<ul>' + ''.join(issues) + '</ul>' if issues else ''
+    return (f'<div class="row">{heading}<small>Hace {age} s</small></div>'
+            f'<strong>{" · ".join(totals)}</strong>{items}'
+            '<p>La auditoría local no determina la exposición a Internet. '
+            'Revisa el router, IPv6 y los permisos de Tailscale por separado.</p>')
+
+
+def trend_chart(history, column):
+    if not history:
+        return ""
+    points = [row[column] for row in history]
+    values = [v for v in points if v is not None]
+    scale = max(values + [1])
+    bars = []
+    for i, value in enumerate(points):
+        x = 10 * (HISTORY_LIMIT - len(points) + i) + 1
+        if value is None:
+            bars.append(f'<path d="M{x} 51h7" stroke="#adc0d5"><title>Sin medición</title></path>')
+        else:
+            height = 2 + round(value * 48 / scale)
+            bars.append(f'<rect x="{x}" y="{52-height}" width="7" height="{height}" rx="1" fill="currentColor">'
+                        f'<title>{value} ms</title></rect>')
+    label = f"{len(values)} de {len(points)} muestras"
+    peak = f"Máx. {max(values)} ms" if values else "Sin medición"
+    return (f'<svg class="trend" viewBox="0 0 300 56" preserveAspectRatio="none" role="img" '
+            f'aria-label="Latencia DNS · {label} · {peak}">'
+            '<path d="M0 53h300 M0 27h300" stroke="#29394d" stroke-dasharray="3 3"/>'
+            + "".join(bars) + f'</svg><div class="trend-label"><span>{label}</span><span>{peak}</span></div>')
+
+
+def render_html(data, age=0, refresh=None, audit=None, audit_age=None):
     refresh = REFRESH if refresh is None else refresh
+    isolated = data.get("isolated", False)
     adguard = data.get("engine") == "adguard"
     engine_key = "adguard" if adguard else "pihole"
     checks = data["verify"]
@@ -655,11 +994,15 @@ def render_html(data, age=0, refresh=None):
         answer = data.get("dns_" + key)
         state = "Activo" if active else "Inactivo"
         css = "ok" if active else "bad"
-        reply = esc(answer) if answer else '<span class="warn">Sin confirmar</span>'
+        reply = ("Confirmada" if isolated else esc(answer)) if answer else '<span class="warn">Sin confirmar</span>'
+        latency = data.get("filter_latency_ms" if key == "pihole" else "unbound_latency_ms")
+        latency_card = (f'<div><small>Latencia DNS</small><strong>{latency if latency is not None else "Sin datos"}'
+                        f'{" ms" if latency is not None else ""}</strong></div>') if isolated else ""
+        chart = trend_chart(data.get("history", []), int(key == "unbound")) if isolated else ""
         return f"""<section class="service {role}">
         <div class="row"><div>{logo}</div><span class="state {css}">{state}</span></div>
-        <div class="stats"><div><small>Puerto DNS</small><strong>{esc(port)}</strong></div>
-        <div><small>Respuesta IPv4</small><strong>{reply}</strong></div></div></section>"""
+        <div class="stats{' has-latency' if isolated else ''}"><div><small>Puerto DNS</small><strong>{esc(port)}</strong></div>
+        <div><small>Respuesta IPv4</small><strong>{reply}</strong></div>{latency_card}</div>{chart}</section>"""
 
     name = "AdGuard Home" if adguard else "Pi-hole"
     icon = "" if adguard else '<img class="mark" src="/pihole.svg" alt="">'
@@ -687,11 +1030,13 @@ def render_html(data, age=0, refresh=None):
         detail = f"<small>{esc(host)}</small>" if host else ""
         lists.append(f'<div class="item">{esc(label)}{detail}</div>')
     count = len(lists) if data["adlists"] is not None else "Sin datos"
+    if isolated:
+        count = metric(data.get("list_count"))
     hint = ""
     if str(data["clients"]) in ("0", "1", "2"):
         hint = '<p class="hint">Pocos clientes visibles. Si esperabas más, revisa el DNS que entrega el router por DHCP.</p>'
     action = "Panel de solo lectura"
-    if ALLOW_RESTART:
+    if ALLOW_RESTART and not isolated:
         action = f"""<details><summary>Administrar servicios</summary>
         <p>Reiniciar Unbound y {name} interrumpe el DNS temporalmente.</p>
         <form method="post" action="/restart">
@@ -700,26 +1045,45 @@ def render_html(data, age=0, refresh=None):
     refresh_tag = f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh else ""
     controls = (f'<small>Cada {int(refresh)} s</small><a class="link" href="/?pausa=1">Pausar</a>'
                 if refresh else '<small>En pausa</small><a class="link" href="/">Reanudar</a>')
+    update_url = "/" if refresh else "/?pausa=1"
+    if audit_age is not None:
+        controls = '<a class="link" href="/">Volver al estado DNS</a>'
+        update_url = "/?auditoria=1"
     metric_name = "Reglas en archivos" if adguard else "Entradas de Gravity"
     source = "Menú JSON" if data.get("from_menu") else "Lectura local"
+    source = "Recolector local" if isolated else f"{source} · Caché de {BoundedHTTPServer.snapshot_ttl} s"
+    query_metrics = ""
+    if isolated and adguard:
+        percent = filter_percent(data["queries"], data["blocked"])
+        ratio = f'<small class="ratio">{percent}</small>' if percent else ""
+        query_metrics = (f'<div><small>Consultas registradas en 24 h</small><strong>{metric(data["queries"])}</strong></div>'
+                         f'<div><small>Consultas filtradas en 24 h</small><strong>{metric(data["blocked"])}</strong>{ratio}</div>')
+    list_section = "" if isolated else ('<section><div class="row title"><h2>Listas de bloqueo</h2></div>'
+        f'<div class="list">{"".join(lists) or "<p>Sin listas visibles</p>"}</div></section>')
+    if isolated:
+        daemon = {"active": "Activo", "inactive": "Inactivo", "failed": "Falló"}.get(data.get("tailscaled"), "Sin verificar")
+        list_section = ('<section class="summary-list"><div class="title"><h2>Estado local</h2></div>'
+                        f'<div class="item"><span>Servicio de Tailscale</span><strong>{daemon}</strong></div>'
+                        f'<div class="item"><span>Copias DNS marcadas</span><strong>{metric(data.get("backups"))}</strong></div>'
+                        '<p>Comprueba los permisos de la red y la restauración de las copias por separado.</p></section>')
     return f"""<!doctype html><html lang="es"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Estado DNS · Nexo DNS</title><link rel="icon" href="/logo.svg">{refresh_tag}
     <style>{CSS}</style></head><body class="engine-{engine_key}"><main>
     <header><div class="pair brand"><img src="/logo.svg" alt="">Nexo DNS</div>
-    <div class="controls">{controls}<a class="link" href="{'/' if refresh else '/?pausa=1'}">Actualizar</a></div></header>
-    <div class="row intro"><div><h1>Estado de la red</h1>
+    <div class="controls">{controls}<a class="link" href="{update_url}">Actualizar</a></div></header>
+    <div class="row intro"><div><h1>Estado del DNS</h1>
     <p>Instantánea · {esc(data['timestamp'])} · hace {int(age)} s</p></div>
     <span class="state {tone}">{summary}</span></div>
     <div class="grid">{cards}</div>
-    <div class="metrics"><div><small>{metric_name}</small><strong>{metric(data['gravity'])}</strong></div>
+    <div class="metrics{' has-queries' if query_metrics else ''}"><div><small>{metric_name}</small><strong>{metric(data['gravity'])}</strong></div>
     <div><small>Clientes en 24 h</small><strong>{metric(data['clients'])}</strong></div>
-    <div><small>Listas configuradas</small><strong>{count}</strong></div></div>{hint}
-    <div class="grid"><section><div class="row title"><h2>Verificaciones</h2>
+    <div><small>Listas configuradas</small><strong>{count}</strong></div>{query_metrics}</div>{hint}
+    <section class="audit">{render_audit(audit, audit_age)}</section>
+    <div class="grid"><section><div class="row title"><h2>Verificaciones DNS</h2>
     <small>{passed} de {len(checks)} correctas</small></div>{''.join(rows) or '<p>Sin datos</p>'}</section>
-    <section><div class="row title"><h2>Listas de bloqueo</h2></div>
-    <div class="list">{''.join(lists) or '<p>Sin listas visibles</p>'}</div></section></div>
-    <footer><span>{source} · Caché de {BoundedHTTPServer.snapshot_ttl} s</span>{action}</footer>
+    {list_section}</div>
+    <footer><span>{source}</span>{action}</footer>
     </main></body></html>"""
 
 
@@ -826,11 +1190,16 @@ class BoundedHTTPServer(http.server.ThreadingHTTPServer):
     request_queue_size = 16
     read_timeout = 5
     snapshot_ttl = 10
+    audit_ttl = 60
 
-    def __init__(self, address, handler, max_connections=16):
+    def __init__(self, address, handler, max_connections=16, *, snapshot_file=None, audit_file=None):
         self.slots = threading.BoundedSemaphore(max_connections)
         self._snapshot_lock = threading.Lock()
+        self._audit_lock = threading.Lock()
         self._snapshot = None
+        self._audit = None
+        self.snapshot_file = snapshot_file
+        self.audit_file = audit_file
         self.allowed_hosts = {address[0].lower()}
         if is_loopback_host(address[0]):
             self.allowed_hosts.update({"localhost", "127.0.0.1", "::1"})
@@ -847,14 +1216,39 @@ class BoundedHTTPServer(http.server.ThreadingHTTPServer):
         with self._snapshot_lock:
             now = time.monotonic()
             if self._snapshot is None or now - self._snapshot[1] >= self.snapshot_ttl:
-                data = collect()
-                self._snapshot = now, time.monotonic(), data
+                if self.snapshot_file:
+                    data, age = read_panel_snapshot(self.snapshot_file)
+                else:
+                    data, age = collect(), 0
+                self._snapshot = now - age, time.monotonic(), data
             started, _, data = self._snapshot
-            return data, int(time.monotonic() - started)
+            age = int(time.monotonic() - started)
+            if self.snapshot_file and age > STATUS_MAX_AGE:
+                return None, 0
+            return data, age
+
+    def get_audit(self, active_engine):
+        if self.snapshot_file:
+            return read_panel_snapshot(self.audit_file, max_age=AUDIT_MAX_AGE, active_engine=active_engine)
+        # Una auditoría lenta no debe agotar los hilos de la vista DNS.
+        if not self._audit_lock.acquire(blocking=False):
+            return None, 0
+        try:
+            now = time.monotonic()
+            if (self._audit is None or self._audit[0] != active_engine
+                    or now - self._audit[1] >= self.audit_ttl):
+                self._audit = active_engine, now, read_nexo_audit(active_engine)
+            _, started, states = self._audit
+            return states, int(time.monotonic() - started)
+        finally:
+            self._audit_lock.release()
 
     def restart_services(self):
-        with self._snapshot_lock:
+        if self.snapshot_file:
+            return False
+        with self._audit_lock, self._snapshot_lock:
             self._snapshot = None
+            self._audit = None
             return restart()
 
     def process_request(self, request, client_address):
@@ -957,11 +1351,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", "/")
             self.end_headers()
             return
-        if self.path not in ("/", "/?pausa=1"):
+        if self.path not in ("/", "/?pausa=1", "/?auditoria=1"):
             self.send_error(404)
             return
+        if (self.path == "/?auditoria=1" and AUTH_USER is None
+                and not is_loopback_host(self.server.server_address[0])):
+            self.send_error(403, "La auditoria remota requiere autenticacion")
+            return
         data, age = self.server.get_snapshot()
-        html = render_html(data, age, 0 if self.path == "/?pausa=1" else REFRESH)
+        if data is None:
+            self.send_error(503, "Instantanea DNS no disponible")
+            return
+        if self.path == "/?auditoria=1":
+            started = time.monotonic()
+            audit, audit_age = self.server.get_audit(data["engine"])
+            html = render_html(data, age + int(time.monotonic() - started), 0, audit, audit_age)
+        else:
+            html = render_html(data, age, 0 if self.path == "/?pausa=1" else REFRESH)
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
@@ -975,7 +1381,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._deny()
             return
         if self.path == "/restart":
-            if not ALLOW_RESTART:
+            if self.server.snapshot_file or not ALLOW_RESTART:
                 self.send_error(403, "Panel de solo lectura")
                 return
             lengths = self.headers.get_all("Content-Length", [])
@@ -1019,6 +1425,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 def main():
     ap = argparse.ArgumentParser(description="nexo-dns - panel web")
+    modes = ap.add_mutually_exclusive_group()
+    modes.add_argument("--snapshot-file", help="Sirve una instantánea local como usuario sin privilegios")
+    modes.add_argument("--collect-snapshot", help="Publica una instantánea DNS como root y termina")
+    modes.add_argument("--collect-audit", help="Publica una auditoría local como root y termina")
+    ap.add_argument("--audit-file", help="Instantánea de auditoría para el modo aislado")
     ap.add_argument("--host", default="127.0.0.1", help="Host (default: 127.0.0.1)")
     ap.add_argument("--port", type=int, default=8080, help="Puerto (default: 8080)")
     ap.add_argument("--auth", help="Autenticacion basica: usuario:password")
@@ -1033,6 +1444,34 @@ def main():
     ap.add_argument("--refresh", type=int, choices=(15, 30, 60, 120), default=15,
                     help="Intervalo de actualización del panel en segundos")
     args = ap.parse_args()
+    output = args.collect_snapshot or args.collect_audit
+    if output:
+        output = os.path.abspath(output)
+        if not hasattr(os, "geteuid") or os.geteuid() != 0:
+            ap.error("El recolector requiere root")
+        try:
+            if not trusted_snapshot_directory(output):
+                ap.error("El directorio de la instantánea debe estar administrado por root")
+            if args.collect_audit:
+                active_engine = engine()
+                states = read_nexo_audit(active_engine)
+                if states is None:
+                    # Sustituye una auditoría anterior si la comprobación actual falla.
+                    publish_panel_snapshot(output, {"engine": active_engine, "states": {}}, audit=True)
+                    ap.exit(1, "Auditoría sin verificar\n")
+                publish_panel_snapshot(output, {"engine": active_engine, "states": states}, audit=True)
+            else:
+                publish_panel_snapshot(output, collect(for_snapshot=True))
+        except (OSError, ValueError):
+            ap.exit(1, "No se pudo publicar la instantánea\n")
+        return
+    if args.audit_file and not args.snapshot_file:
+        ap.error("--audit-file requiere --snapshot-file")
+    if args.snapshot_file:
+        if not hasattr(os, "geteuid") or os.geteuid() == 0:
+            ap.error("--snapshot-file requiere un usuario sin privilegios en Linux")
+        if args.allow_restart or not is_loopback_host(args.host):
+            ap.error("El panel aislado escucha en localhost y es de solo lectura")
     global REFRESH
     REFRESH = args.refresh
 
@@ -1078,7 +1517,8 @@ def main():
     if not is_loopback_host(args.host):
         print("AVISO: Basic Auth no cifra el trafico. Usa Tailscale o un proxy HTTPS.")
 
-    with BoundedHTTPServer((args.host, args.port), Handler) as httpd:
+    with BoundedHTTPServer((args.host, args.port), Handler,
+                           snapshot_file=args.snapshot_file, audit_file=args.audit_file) as httpd:
         httpd.allowed_hosts.update(allowed_hosts)
         print("Dashboard en http://{}:{}".format(args.host, args.port))
         if args.host == "0.0.0.0":

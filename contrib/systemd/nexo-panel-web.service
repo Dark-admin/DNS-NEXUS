@@ -1,0 +1,31 @@
+[Unit]
+Description=Panel de solo lectura de Nexo DNS
+Wants=nexo-panel-collect.service
+After=nexo-panel-collect.service
+
+[Service]
+User=nexo-panel
+Group=nexo-panel
+ExecStart=/usr/bin/python3 -I /usr/local/lib/nexo-panel/dashboard.py --snapshot-file /run/nexo-panel/status.json --audit-file /run/nexo-panel/audit.json --host 127.0.0.1 --port 8080 --refresh 60
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+SystemCallFilter=~connect
+InaccessiblePaths=-/opt/AdGuardHome -/etc/pihole -/etc/unbound -/etc/nexo-dns.conf -/run/lock
+TasksMax=24
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

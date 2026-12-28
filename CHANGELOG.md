@@ -1,6 +1,19 @@
 # Cambios
 
-## 4.9.0 — sin publicar
+## 4.9.1
+
+- El panel separa el estado DNS de la auditoría de seguridad, verifica el
+  propietario de los puertos y ofrece un modo de solo lectura con usuario propio.
+- El menú comprueba la integridad de los instaladores oficiales, pide
+  confirmación al reiniciar y permite revisar y revertir ajustes de Tailscale.
+- El cambio de IPv4 comprueba el perfil de NetworkManager y las respuestas
+  del filtro. Una interrupción deja una marca para revisión desde consola.
+- Las copias DNS nuevas incluyen huellas. La recuperación asistida rechaza
+  capturas incompletas de AdGuard y conserva los ajustes guardados al parar.
+- La publicación requiere un ensayo firmado de reversión vinculado al
+  commit y al ZIP de 4.9.1.
+
+## 4.9.0 — 2026-12-26
 
 ### Cortafuegos
 
