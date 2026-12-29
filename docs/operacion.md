@@ -17,7 +17,7 @@ bash nexo-dns.sh --version
 make check
 ```
 
-Espera `nexo-dns 4.9.0` en este candidato. Las sumas locales permiten detectar
+Esta revisión indica `nexo-dns 4.9.1`. Las sumas locales permiten detectar
 cambios posteriores, pero no autentican el origen. Conserva el SHA y las sumas
 con tu respaldo. Instala desde el mismo árbol que verificaste.
 
@@ -79,9 +79,9 @@ del commit revisado. Usa una carpeta de extracción que todavía no exista.
 (
   set -eu
   sha=SHA_COMPLETO_REVISADO
-  python3 tools/package.py "$sha" --extract prueba-490
-  python3 tools/package.py "$sha" --verify dist/DNS-NEXUS-4.9.0.zip
-  cd prueba-490/DNS-NEXUS-4.9.0
+  python3 tools/package.py "$sha" --extract prueba-491
+  python3 tools/package.py "$sha" --verify dist/DNS-NEXUS-4.9.1.zip
+  cd prueba-491/DNS-NEXUS-4.9.1
   make check
 )
 ```
@@ -94,7 +94,8 @@ registrados en ese commit. El ZIP contiene fuentes, pruebas, documentación,
 recursos y licencias. Ejecuta el script con Bash, ya que la extracción
 no requiere conservar permisos ejecutables. Consulta el
 [ensayo de firma y verificación de la entrega](verificar-entrega.md).
-Este paquete de desarrollo sigue sin firma oficial.
+La construcción local no firma el ZIP. Comprueba la firma de los archivos
+publicados con las instrucciones de la entrega correspondiente.
 
 ## Cortafuegos
 
@@ -161,6 +162,9 @@ del servidor incluso fuera de casa.
 
 ## Copias y restauración
 
+Ante una interrupción, consulta [cómo revisar y recuperar la transacción](recuperacion-dns.md).
+Para los cambios de IP o de Tailscale sigue la [guía de red](cambios-red.md).
+
 Los directorios de respaldo en `/var/backups/nexo-dns/` tienen permisos
 privados (`0700`). El script usa un bloqueo para evitar cambios simultáneos.
 
@@ -176,6 +180,10 @@ la incorporación de esta marca siguen disponibles para restaurar. Los
 directorios ajenos y los enlaces simbólicos quedan fuera de la rotación.
 
 ## Panel web
+
+Para separar la recolección de datos del proceso HTTP, consulta el
+[panel de solo lectura con usuario propio](panel-aislado.md). Las indicaciones
+que siguen se refieren al modo directo.
 
 El panel requiere Python 3.8+ y conserva los logotipos en `assets/` junto a
 `dashboard.py`. En el servidor, crea una sola vez un archivo privado con
@@ -205,6 +213,22 @@ de la prueba DNS y el origen de la información. Un proceso activo no confirma
 que resuelva. Las listas configuradas pueden incluir entradas desactivadas.
 Gravity cuenta entradas y AdGuard cuenta líneas de reglas en los archivos.
 
+Los indicadores de puertos comprueban que el proceso esperado atienda TCP
+y UDP en el destino local de las consultas (`127.0.0.1`). El filtro también
+puede escuchar en todas las IPv4. Cuando faltan datos para identificar al
+proceso, el panel muestra **Sin verificar**. El resultado de resolución se
+muestra por separado. Estas pruebas no comprueban el acceso desde la LAN.
+
+**Consultar auditoría** pausa el refresco y solicita `audit --json` al menú
+instalado. El informe muestra fallos, advertencias y comprobaciones sin verificar.
+Se reutiliza durante 60 segundos para el mismo motor. **Volver al estado DNS**
+reanuda la vista normal. Si aparece **Auditoría sin verificar**, comprueba el
+menú local con `sudo menu audit`. El panel no pide contraseñas de sudo ni
+modifica permisos. Fuera de localhost, la auditoría requiere autenticación.
+
+La opción 14 del menú interactivo pide confirmación antes de interrumpir
+el DNS. Pulsa Enter para cancelar. El reinicio web sigue desactivado por defecto.
+
 Usa `--refresh 30` para espaciar las actualizaciones (15, 30, 60 o 120 s).
 Pausar solo afecta a esa pestaña. Actualizar reutiliza la instantánea durante
 10 s. Instala el directorio `assets/` junto a `dashboard.py` para servir los
@@ -224,6 +248,14 @@ en `checks` y los totales en `summary`. Cuando emite el JSON, devuelve el
 código 0 si no hubo fallos o 1 si detectó un fallo. Ambas salidas requieren
 `python3` e incluyen `schema_version: 1`. Los comandos sin `--json`
 conservan la salida de texto.
+
+Si falta la tabla propia en un listado correcto, `firewall_loaded` indica
+`fail`. Si no se puede consultar la tabla ni confirmar su ausencia, indica
+`unknown`. Revisa también estos estados aunque el código de salida sea 0.
+La tabla de Nexo por sí sola no determina la exposición a Internet.
+Si existe el marcador de cambio temporal, `firewall_pending` avisa de que
+hay una confirmación o recuperación pendiente. Verifica el estado en el
+servidor. El aviso no comprueba el temporizador ni confirma reglas.
 
 ## Rendimiento
 

@@ -91,6 +91,12 @@ if fw_active; then echo 'ERROR: aplicó reglas con nftables.service personalizad
 NATIVE_TEST=ok
 install_firewall_quiet
 fw_trust_drift
+(
+  format=--json; failures=0; warnings=0; records=()
+  audit_firewall_rules
+  [[ ${records[1]} == pass ]] || { echo "ERROR: ${records[2]}"; exit 1; }
+  echo 'PASS auditoría de los descartes TCP y UDP en la cadena cargada'
+)
 cp "$FW_TRUST_CONF" "$task_dir/trusted.snapshot"
 printf 'IPV4=\nIPV6=\n' > "$FW_TRUST_CONF"
 drift_rc=0

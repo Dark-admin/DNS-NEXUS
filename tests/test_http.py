@@ -1,6 +1,7 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import http.client
+import json
 import os
 from pathlib import Path
 import socket
@@ -58,6 +59,111 @@ class HttpIntegrationTests(unittest.TestCase):
 
     def test_unknown_route_returns_404(self):
         self.assertEqual(self.request("GET", "/anything")[0], 404)
+
+    def audit_result(self):
+        checks = {key: {"state": "pass", "message": "dato privado"}
+                  for key in ("dns_services", "dns_resolution", "unbound_config", "unbound_sockets")}
+        checks["firewall_loaded"] = {"state": "fail", "message": "dato privado"}
+        checks["ssh_password"] = {"state": "warn", "message": "dato privado"}
+        checks["external_checks"] = {"state": "info", "message": "dato privado"}
+        return {"schema_version": 1, "engine": "adguard", "checks": checks,
+                "summary": {"failures": 1, "warnings": 1}}
+
+    def test_normal_view_stays_available_during_audit(self):
+        started, finish = threading.Event(), threading.Event()
+
+        def slow_audit(engine):
+            started.set()
+            finish.wait(5)
+            return None
+
+        with mock.patch.object(dashboard, 'read_nexo_audit', slow_audit), ThreadPoolExecutor(2) as pool:
+            audit = pool.submit(self.request, 'GET', '/?auditoria=1')
+            try:
+                self.assertTrue(started.wait(2))
+                home = pool.submit(self.request, 'GET', '/')
+                self.assertEqual(home.result(timeout=1.5)[0], 200)
+                self.assertFalse(audit.done())
+            finally:
+                finish.set()
+            self.assertEqual(audit.result()[0], 200)
+
+    def test_on_demand_audit_keeps_exit_one_and_separates_it_from_dns(self):
+        dashboard.collect.return_value["verify"] = {str(i): True for i in range(6)}
+        result = dashboard.subprocess.CompletedProcess([], 1, json.dumps(self.audit_result()))
+        with mock.patch.object(dashboard, "menu_supports_status_json", return_value=True), \
+                mock.patch.object(dashboard.subprocess, "run", return_value=result) as run:
+            home = self.request("GET", "/")[1]
+            self.assertIn("Verificaciones DNS", home)
+            self.assertIn('href="/?auditoria=1"', home)
+            run.assert_not_called()
+            for _ in range(2):
+                code, body, _ = self.request("GET", "/?auditoria=1")
+                self.assertEqual(code, 200)
+                self.assertIn("6 de 6 correctas", body)
+                self.assertIn("1 fallo", body)
+                self.assertIn("1 advertencia", body)
+                self.assertIn("Cortafuegos de Nexo", body)
+                self.assertIn("SSH permite contraseñas", body)
+                self.assertNotIn("dato privado", body)
+                self.assertNotIn('http-equiv="refresh"', body)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0], dashboard.SUDO + [dashboard.NEXO_MENU, "audit", "--json"])
+            self.server.audit_ttl = 0
+            self.request("GET", "/?auditoria=1")
+            self.assertEqual(run.call_count, 2)
+
+    def test_invalid_or_mismatched_audit_never_claims_success(self):
+        report = self.audit_result()
+        for rc, output in (
+                (0, json.dumps(report)), (2, json.dumps(report)), (1, "{broken"),
+                (1, json.dumps(dict(report, engine="pihole"))),
+                (1, json.dumps(dict(report, schema_version=True))),
+                (1, json.dumps(dict(report, summary={"failures": 1, "warnings": 0}))),
+                (1, json.dumps(dict(report, checks={"firewall_loaded": {"state": []}}))),
+                (0, json.dumps(dict(report, checks={}, summary={"failures": 0, "warnings": 0})))):
+            self.server.audit_ttl = 0
+            result = dashboard.subprocess.CompletedProcess([], rc, output)
+            with self.subTest(rc=rc, output=output), \
+                    mock.patch.object(dashboard, "menu_supports_status_json", return_value=True), \
+                    mock.patch.object(dashboard.subprocess, "run", return_value=result):
+                code, body, _ = self.request("GET", "/?auditoria=1")
+                self.assertEqual(code, 200)
+                self.assertIn("Auditoría sin verificar", body)
+                self.assertNotIn("0 fallos", body)
+
+    def test_audit_respects_host_authentication_and_menu_trust(self):
+        with mock.patch.object(dashboard, "menu_supports_status_json", return_value=False), \
+                mock.patch.object(dashboard.subprocess, "run") as run:
+            path = "/?auditoria=1"
+            self.assertEqual(self.request("GET", path, headers={"Host": "invalid.test"})[0], 403)
+            with mock.patch.object(dashboard, "AUTH_USER", "usuario"):
+                self.assertEqual(self.request("GET", path)[0], 401)
+            self.assertIn("Auditoría sin verificar", self.request("GET", path)[1])
+            run.assert_not_called()
+
+    def test_no_audit_over_unauthenticated_network_listener(self):
+        with mock.patch.object(self.server, "server_address", ("0.0.0.0", self.server.server_port)), \
+                mock.patch.object(self.server, "get_audit", return_value=(None, 0)) as audit:
+            conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+            self.addCleanup(conn.close)
+            conn.request("GET", "/?auditoria=1")
+            self.assertEqual(conn.getresponse().status, 403)
+            audit.assert_not_called()
+
+    def test_audit_exit_zero_preserves_unknown_and_invalidates_after_restart(self):
+        report = self.audit_result()
+        del report["checks"]["ssh_password"]
+        report["checks"]["firewall_loaded"]["state"] = "unknown"
+        report["summary"] = {"failures": 0, "warnings": 0}
+        result = dashboard.subprocess.CompletedProcess([], 0, json.dumps(report).encode())
+        with mock.patch.object(dashboard, "menu_supports_status_json", return_value=True), \
+                mock.patch.object(dashboard.subprocess, "run", return_value=result) as run:
+            self.assertIn("1 sin verificar", self.request("GET", "/?auditoria=1")[1])
+            self.server.restart_services()
+            run.side_effect = dashboard.subprocess.TimeoutExpired("menu", 10)
+            self.assertIn("Auditoría sin verificar", self.request("GET", "/?auditoria=1")[1])
+            self.assertEqual(run.call_count, 2)
 
     def test_untrusted_host_is_rejected(self):
         self.assertEqual(self.request("GET", "/", headers={"Host": "attacker.example"})[0], 403)

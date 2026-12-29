@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       approved_sha:
-        description: SHA completo aprobado de v4.9.0
+        description: SHA completo aprobado de v4.9.1
         required: true
         type: string
       ci_run:
@@ -19,13 +19,13 @@ on:
         required: true
         type: string
       confirmation:
-        description: Escribe v4.9.0 para autorizar firma pública y borrador
+        description: Escribe v4.9.1 para autorizar firma pública y borrador
         required: true
         type: string
 
 permissions: {}
 concurrency:
-  group: dns-nexus-release-490
+  group: dns-nexus-release-491
   cancel-in-progress: false
 
 env:
@@ -42,8 +42,8 @@ jobs:
       manifest_sha256: ${{ steps.prepare.outputs.manifest_sha256 }}
     if: >-
       github.repository == 'Dark-admin/DNS-NEXUS' &&
-      github.ref == 'refs/tags/v4.9.0' && github.ref_protected &&
-      github.sha == inputs.approved_sha && inputs.confirmation == 'v4.9.0'
+      github.ref == 'refs/tags/v4.9.1' && github.ref_protected &&
+      github.sha == inputs.approved_sha && inputs.confirmation == 'v4.9.1'
     runs-on: ubuntu-24.04
     permissions:
       contents: read

@@ -20,6 +20,27 @@ def declared_version():
 
 
 class TuiBrandTests(unittest.TestCase):
+    def test_option_14_requires_confirmation_before_either_restart(self):
+        # Mantener el despacho real, simulando terminal, dibujo y servicios.
+        code = r'''
+source <(sed -e '/^COMMAND=/,$d' -e 's/if \[\[ ! -t 0 \]\]; then/if false; then/' nexo-dns.sh)
+load_conf() { :; }; detect_os() { :; }; detect_platform() { :; }
+elegir_layout() { :; }; clear_screen() { :; }; draw_brand_header() { :; }
+btop() { :; }; bsep() { :; }; brow() { :; }; bbot() { :; }
+menu_items() { :; }; sec() { :; }; mi() { :; }; service_badge() { :; }
+sleep() { :; }; pause() { :; }
+ENGINE=adguard; IS_VPS=0; BOXW=60; PLATFORM=test; LISTEN_IP=127.0.0.1
+systemctl() { if [[ "$1" == restart ]]; then echo "$2" >&2; fi; return 0; }
+panel
+'''
+        for answer, expected in (("", []), ("n", []), ("s", ["unbound", "AdGuardHome"])):
+            with self.subTest(answer=answer):
+                result = subprocess.run(["bash", "-c", code], cwd=ROOT, text=True,
+                                        input=f"14\n{answer}\n0\n", timeout=15, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr.splitlines(), expected)
+                self.assertIn("interrumpe", result.stdout)
+
     def test_version_matches_candidate_and_runs_standalone(self):
         version = declared_version()
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")

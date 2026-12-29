@@ -20,6 +20,12 @@ def require(ok, name):
         raise ValueError("Falló la comprobación de " + name)
 
 
+def check_health(health, phase):
+    summary = "Pruebas DNS correctas" if phase in ("updated", "rebooted") else "Todo correcto"
+    for text in ("firma válida aceptada", "dnssec-failed.org rechazado", summary):
+        require(text in health, text)
+
+
 def measure(phase, expected):
     require(command("systemd-detect-virt") == "vmware", "VMware")
     for service in ("pihole-FTL", "unbound", "dns-nexus-panel", "nexo-dns-firewall"):
@@ -40,8 +46,7 @@ def measure(phase, expected):
                              "example.org", "A", "+short", "+time=5", "+tries=2")
             require(any(line[:1].isdigit() for line in answer.splitlines()), transport)
     health = command("sudo", "-n", str(menu), "health")
-    for text in ("firma válida aceptada", "dnssec-failed.org rechazado", "Todo correcto"):
-        require(text in health, text)
+    check_health(health, phase)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     url = "http://127.0.0.1:8080/"
     with opener.open(url, timeout=60) as response:

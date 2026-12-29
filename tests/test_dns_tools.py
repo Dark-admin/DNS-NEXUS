@@ -92,7 +92,16 @@ health_check
 ''')
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn('Zona raíz local: no se pudo comprobar', result.stdout)
-        self.assertIn('Todo correcto', result.stdout)
+        from tools import measure_rollback as mr
+        self.assertIn('Pruebas DNS correctas', result.stdout)
+        mr.check_health(result.stdout, 'updated')
+        legacy = result.stdout.replace('Pruebas DNS correctas', 'Todo correcto')
+        mr.check_health(legacy, 'restored-boot')
+        with self.assertRaises(ValueError):
+            mr.check_health(legacy, 'rebooted')
+        with self.assertRaises(ValueError):
+            mr.check_health(result.stdout.replace('dnssec-failed.org rechazado', ''), 'updated')
+        self.assertIn('menu audit', result.stdout)
 
     def test_status_includes_root_zone_indicator(self):
         result = self.shell(r'''
