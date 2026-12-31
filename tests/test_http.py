@@ -48,6 +48,19 @@ class HttpIntegrationTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_direct_mode_keeps_only_recent_latency_history_for_same_ports(self):
+        self.server.snapshot_ttl = 0
+        sample = dict(dashboard.collect.return_value, filter_port="53", unbound_port="5335",
+                      filter_latency_ms=0, unbound_latency_ms=3)
+        dashboard.collect.side_effect = [sample, dict(sample, filter_latency_ms=2),
+                                         dict(sample, filter_port="5300")]
+        self.assertEqual(self.server.get_snapshot()[0]["history"], [[0, 3]])
+        self.assertEqual(self.server.get_snapshot()[0]["history"], [[0, 3], [2, 3]])
+        page = self.request("GET", "/")[1]
+        self.assertEqual(self.server._snapshot[2]["history"], [[0, 3]])
+        self.assertEqual(page.count('class="trend"'), 2)
+        self.assertIn("Latencia DNS", page)
+
     def test_readonly_page_and_restart_rejection(self):
         status, body, headers = self.request("GET", "/")
         self.assertEqual(status, 200)
@@ -87,6 +100,19 @@ class HttpIntegrationTests(unittest.TestCase):
             finally:
                 finish.set()
             self.assertEqual(audit.result()[0], 200)
+
+    def test_home_shows_only_a_recent_audit_of_current_engine_without_triggering_one(self):
+        with mock.patch.object(dashboard, "read_nexo_audit", return_value={"dns_services": "pass"}) as audit:
+            self.assertIn("Última auditoría sin verificar", self.request("GET", "/")[1])
+            audit.assert_not_called()
+            self.request("GET", "/?auditoria=1")
+            self.assertIn("Última auditoría ·", self.request("GET", "/")[1])
+            _, started, states = self.server._audit
+            self.server._audit = "pihole", started, states
+            self.assertIn("Última auditoría sin verificar", self.request("GET", "/")[1])
+            self.server._audit = "adguard", started - 3605, states
+            self.assertIn("Última auditoría sin verificar", self.request("GET", "/")[1])
+            audit.assert_called_once()
 
     def test_on_demand_audit_keeps_exit_one_and_separates_it_from_dns(self):
         dashboard.collect.return_value["verify"] = {str(i): True for i in range(6)}
@@ -141,6 +167,22 @@ class HttpIntegrationTests(unittest.TestCase):
                 self.assertEqual(self.request("GET", path)[0], 401)
             self.assertIn("Auditoría sin verificar", self.request("GET", path)[1])
             run.assert_not_called()
+
+    def test_unauthenticated_lan_does_not_disclose_server_addresses_or_last_audit(self):
+        dashboard.collect.return_value.update(lan_addresses=["192.168.50.10"], transports=[[True, True]] * 2)
+        self.assertIn("192.168.50.10", self.request("GET", "/")[1])
+        with mock.patch.object(self.server, "server_address", ("0.0.0.0", self.server.server_port)), \
+                mock.patch.object(self.server, "recent_audit") as read:
+            conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+            self.addCleanup(conn.close)
+            conn.request("GET", "/")
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            body = response.read().decode()
+            self.assertIn("LAN 1", body)
+            self.assertNotIn("192.168.50.10", body)
+            read.assert_not_called()
+        self.assertIn("192.168.50.10", self.request("GET", "/")[1])
 
     def test_no_audit_over_unauthenticated_network_listener(self):
         with mock.patch.object(self.server, "server_address", ("0.0.0.0", self.server.server_port)), \

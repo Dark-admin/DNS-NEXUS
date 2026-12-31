@@ -78,7 +78,11 @@ port_taken_by_other() { return 1; }
 unbound-checkconf() { return 0; }
 apply_sysctl_dns() { :; }
 dig() {
-  if [[ "$*" == *dnssec-failed.org* ]]; then echo 'status: SERVFAIL'; else echo 'flags: qr ad;'; fi
+  if [[ "$*" == *dnssec-failed.org* && "$*" != *+cdflag* ]]; then
+    printf ';; ->>HEADER<<- status: SERVFAIL\n'
+  elif [[ "$*" == *+dnssec* ]]; then
+    printf ';; ->>HEADER<<- status: NOERROR\n;; flags: qr ra ad;\nexample.com. 60 IN A 8.8.8.8\n'
+  fi
 }
 systemctl() {
   local verb="$1" service="${@: -1}" p="$TEST_DIR/${@: -1}"
@@ -285,10 +289,10 @@ backups_menu
 
     def test_terminal_setup_local_api_and_process_identity(self):
         script = (ROOT / "nexo-dns.sh").read_text(encoding="utf8")
-        code = script.split("agh_terminal_setup() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        code = script.split("agh_local_api() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
         for pid in ("4321", "9876"):
             with self.subTest(pid=pid), warnings.catch_warnings(), \
-                    mock.patch("sys.argv", ["-", "5300", "8081", "setup.service"]), \
+                    mock.patch("sys.argv", ["-", "5300", "8081", "setup.service", "setup", "unused"]), \
                     mock.patch("builtins.open", mock.mock_open(read_data="tester\n")), \
                     mock.patch("getpass.getpass", return_value="dummy-value"), \
                     mock.patch("subprocess.check_output", side_effect=["4321", \
@@ -1094,7 +1098,7 @@ systemctl start "$AGH_SVC"
 cp "$AGH_YAML" "$TEST_DIR/before.yaml"
 LISTAS_RECOMENDADAS=('https://example.org/extra|Extra')
 agh_validate_config() {
-  cmp -s "$AGH_YAML" "$TEST_DIR/before.yaml" &&
+  cmp -s "$TEST_DIR/AdGuardHome.yaml" "$TEST_DIR/before.yaml" &&
     grep -q 'example.org/extra' "$1" && touch "$TEST_DIR/validated-copy"
   return 1
 }

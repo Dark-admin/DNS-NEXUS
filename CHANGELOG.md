@@ -1,5 +1,36 @@
 # Cambios
 
+## 4.9.2
+
+### Menú y validación DNS
+
+- Cambiar el puerto de Unbound conserva la configuración personalizada de
+  AdGuard. Los cambios de puerto del filtro comprueban UDP y TCP en cada
+  dirección LAN del servidor antes de confirmar la transacción.
+- El chequeo y la aplicación de Unbound contrastan el rechazo de la firma
+  rota con la misma consulta sin validación. Un fallo de red deja la
+  comprobación sin confirmar.
+- La opción 7 muestra los cambios de AdGuard y Unbound antes de aplicarlos.
+  Si el perfil coincide, evita reinicios. Los ajustes del sistema se cargan
+  por separado desde el archivo propio y se comprueban tras aplicarlos.
+- La opción 8 actualiza listas por la API local sin reiniciar, reconoce URLs
+  ya inscritas aunque sean el primer campo y comprueba el DNS si se solicita
+  un reinicio explícito.
+- La opción 19 y `perf` comparan AdGuard y Unbound con consultas alternas.
+  El precalentador acepta nombres de servicio HTTPS y SVCB e informa descartes.
+
+### Panel y entrega
+
+- La portada distingue UDP y TCP por dirección, avisos de cambios pendientes,
+  antigüedad de la auditoría y estado de las listas. Las consultas de AdGuard
+  se cuentan exclusivamente con datos de ese motor. Una muestra incompleta
+  deja de producir un porcentaje exacto.
+- Se reutilizan los recuentos de listas intactas. El recolector conserva el
+  índice privado por separado y permite forzar un recuento.
+- El gestor de actualización exige servicios activos y respuestas válidas de
+  ambas capas, además de las seis verificaciones del panel. Se incluye un
+  procedimiento para actualizar la copia instalada de 4.9.0 y 4.9.1.
+
 ## 4.9.1
 
 - El panel separa el estado DNS de la auditoría de seguridad, verifica el

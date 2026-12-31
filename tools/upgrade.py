@@ -5,6 +5,7 @@ import base64
 import contextlib
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,8 @@ import time
 BASE = Path("/var/backups/nexo-deploy")
 LOCK = Path("/run/lock/nexo-dns.lock")
 GUARD = Path("/usr/local/sbin/nexo-upgrade")
+# Gestor idéntico en los árboles oficiales v4.9.0 y v4.9.1.
+PRIOR_GUARD = "4bea3defc18a2c04bb85c1e3379f8d73514fc22036828fbc85a5146b3bb2a375"
 SERVICE = "dns-nexus-panel.service"
 UNIT = "nexo-upgrade-boot.service"
 SYSTEM = Path("/etc/systemd/system")
@@ -151,6 +154,36 @@ def install():
     preflight()
 
 
+def update_guard():
+    """Sustituye exclusivamente la versión anterior conocida, fuera de apply."""
+    require(pending() is None, "Hay una actualización pendiente")
+    candidate = Path(__file__)
+    trusted(candidate.parent)
+    trusted(GUARD.parent)
+    target = inspect(candidate)["sha256"]
+    old = inspect(GUARD)
+    require(old["mode"] == 0o755, "Permisos inesperados del gestor")
+    if old["sha256"] == target:
+        return
+    require(old["sha256"] == PRIOR_GUARD, "Gestor desconocido o con cambios locales")
+    preflight()
+    health()
+    backup = BASE / ("guard-" + PRIOR_GUARD + ".py")
+    if not os.path.lexists(backup):
+        put(backup, source=GUARD)
+    require(inspect(backup) == old and inspect(GUARD) == old, "Revisar copia del gestor")
+    try:
+        put(GUARD, data=candidate.read_bytes(), mode=0o755)
+        installed = inspect(GUARD)
+        require(installed["sha256"] == target and installed["mode"] == 0o755,
+                "Gestor instalado incorrecto")
+        run(GUARD, "--help")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        put(GUARD, source=backup)
+        require(inspect(GUARD) == old, "Revisar restauración del gestor")
+        raise
+
+
 def preflight():
     run("systemctl", "is-active", UNIT)
     run("systemctl", "is-enabled", SERVICE)
@@ -165,11 +198,32 @@ def health():
     run("systemctl", "is-active", SERVICE)
     html = run("curl", "-fsS", "--noproxy", "*", "--max-time", "50",
                "http://127.0.0.1:8080/")
-    require(b"6 de 6 correctas" in html and b"Panel de solo lectura" in html,
-            "El panel no acredita 6/6 en modo de solo lectura")
+    # Una lista puede llamarse «DNS operativo». Exigir los indicadores reales.
+    markers = (b'<small>6 de 6 correctas</small>', b'</span>Panel de solo lectura</footer>',
+               b'<span class="state ok">DNS operativo</span>')
+    require(all(label in html for label in markers),
+            "El panel no acredita DNS operativo y 6/6 en modo de solo lectura")
     status = json.loads(run(MENU, "status", "--json"))
-    require(status.get("schema_version") == 1 and status.get("engine") in ("pihole", "adguard"),
-            "Estado JSON incorrecto")
+    require(isinstance(status, dict) and type(status.get("schema_version")) is int
+            and status["schema_version"] == 1 and status.get("engine") in ("pihole", "adguard")
+            and all(isinstance(status.get(k), dict) for k in ("ports", "services", "resolution")),
+            "Estado JSON incompleto")
+    if "pending" in status:
+        pending_state = status["pending"]
+        require(isinstance(pending_state, dict)
+                and all(pending_state.get(k) is False for k in ("dns", "firewall")),
+                "Revisar cambios pendientes de DNS o cortafuegos")
+    engine = "AdGuardHome" if status["engine"] == "adguard" else "pihole-FTL"
+    for service in (engine, "unbound"):
+        require(status["services"].get(service) == "active", f"Servicio inactivo: {service}")
+    for layer in ("filter_dns", "unbound"):
+        port = status["ports"].get(layer)
+        require(type(port) is int and 1 <= port <= 65535, f"Puerto incorrecto: {layer}")
+        value = status["resolution"].get(layer)
+        require(isinstance(value, str), f"Sin respuesta DNS: {layer}")
+        address = ipaddress.IPv4Address(value)
+        require(address.is_global and not address.is_multicast, f"Respuesta DNS no utilizable: {layer}")
+    require(status["ports"]["filter_dns"] != status["ports"]["unbound"], "Puertos DNS en conflicto")
 
 
 def wait_panel():
@@ -363,7 +417,7 @@ def dispatch(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
-    for action in ("install", "boot", "status", "export"):
+    for action in ("install", "update-guard", "boot", "status", "export"):
         actions.add_parser(action)
     for action in ("confirm", "rollback"):
         actions.add_parser(action).add_argument("id")
@@ -385,6 +439,10 @@ def main():
     require(stat.S_IMODE(BASE.stat().st_mode) == 0o700, "Se requiere directorio privado")
     if args.action == "install":
         install()
+        return
+    if args.action == "update-guard":
+        with lock(BASE / ".operation"), lock(LOCK):
+            update_guard()
         return
     require(Path(__file__) == GUARD, "Utiliza la herramienta instalada")
     with lock(BASE / ".operation"), lock(LOCK):

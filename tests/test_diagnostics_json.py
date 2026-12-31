@@ -18,6 +18,23 @@ class DiagnosticJsonTests(unittest.TestCase):
             cwd=ROOT, capture_output=True, encoding="utf-8", timeout=10,
         )
 
+    def test_status_shares_aliases_and_pending_markers_without_backup_names(self):
+        result = self.shell(r'''
+ENGINE=adguard
+LISTEN_IP=192.168.50.10
+ip() { printf '2: eth0 inet 192.168.50.10/24\n2: eth0 inet 192.168.50.11/24\n3: other inet 192.168.50.12/24\n'; }
+systemctl() { return 1; }
+dig_short() { :; }
+dns_pending() { echo 'operacion-privada'; }
+FW_GUARD=$PWD
+status_json
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["pending"], {"dns": True, "firewall": True})
+        self.assertEqual(data["lan_addresses"], ["192.168.50.10", "192.168.50.11"])
+        self.assertNotIn("operacion-privada", result.stdout)
+
     def test_status_exposes_effective_engine_ports_services_and_probes(self):
         for engine, service in (("pihole", "pihole-FTL"), ("adguard", "AdGuardHome")):
             with self.subTest(engine=engine):

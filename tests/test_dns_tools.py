@@ -82,7 +82,9 @@ timeout() { return 1; }
 FTL_DB=/nonexistent; AGH_LOG=/nonexistent; ENGINE=pihole; IS_VPS=0
 dns_query() {
   case "$3" in
-    dnssec-failed.org) printf ';; ->>HEADER<<- status: SERVFAIL\n'; return ;;
+    dnssec-failed.org)
+      if [[ "$*" != *+cdflag* ]]; then printf ';; ->>HEADER<<- status: SERVFAIL\n'; return; fi
+      ip=8.8.8.8 ;;
     doubleclick.net|googleadservices.com) ip=0.0.0.0 ;;
     *) ip=192.0.2.1 ;;
   esac

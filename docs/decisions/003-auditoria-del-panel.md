@@ -1,7 +1,7 @@
 # 003 — Auditoría del panel a demanda
 
 - **Fecha** 2026-12-28 UTC
-- **Estado** Propuesta
+- **Estado** Implementada y revisada en 4.9.2
 - **Ámbito** Panel y menú
 
 ## Contexto
@@ -19,6 +19,11 @@ web lee el último informe exportado por el administrador, válido una hora.
 Acepta el código 1 únicamente si hay fallos y los totales coinciden con los
 estados. Los textos se generan en el panel para evitar publicar datos del
 sistema que aparezcan en los mensajes del menú.
+
+La portada local o autenticada muestra la antigüedad y los totales de la
+última auditoría del mismo motor durante una hora. Solo lee el resultado
+disponible y conserva los seis indicadores DNS separados. El modo directo
+no revela las direcciones privadas en un acceso de red sin autenticar.
 
 ## Alternativas consideradas
 

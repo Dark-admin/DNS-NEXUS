@@ -1,6 +1,7 @@
 """Pruebas aisladas del gestor. Sin root, red, systemd real ni cambios en /etc."""
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -21,6 +22,9 @@ class UpgradeTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        candidate = self.root / "upgrade.py"
+        candidate.write_bytes(Path(u.__file__).read_bytes())
+        candidate.chmod(0o644)
         self.base = self.root / "state"
         self.base.mkdir()
         self.menu = self.root / "menu"
@@ -32,6 +36,14 @@ class UpgradeTests(unittest.TestCase):
             path.write_bytes(b"#!/bin/bash\n" + u.MARK + b"\nexit 0\n" if path == self.menu else b"# v1\n")
             path.chmod(0o755 if path == self.menu else 0o644)
         self.new = {n: p.read_bytes() + b"# v2\n" for n, p in self.files.items()}
+        self.status = {
+            "schema_version": 1, "engine": "pihole",
+            "ports": {"filter_dns": 53, "unbound": 5335, "web": 80},
+            "services": {"pihole-FTL": "active", "unbound": "active"},
+            "resolution": {"filter_dns": "9.9.9.9", "unbound": "8.8.8.8"},
+        }
+        self.html = (b'<span class="state ok">DNS operativo</span><small>6 de 6 correctas</small>'
+                     b'<footer><span>Prueba</span>Panel de solo lectura</footer>')
         self.calls = []
         real_run = u.run
         real_lstat = Path.lstat
@@ -52,13 +64,13 @@ class UpgradeTests(unittest.TestCase):
             if args[:2] == ("systemctl", "show"):
                 return (u.UNIT + " " + str(self.web / "dashboard.py")).encode()
             if args[0] == "curl":
-                return b"Panel de solo lectura 6 de 6 correctas"
+                return self.html
             if args[0] == self.menu:
-                return b'{"schema_version":1, "engine":"pihole"}'
+                return json.dumps(self.status).encode()
             return b""
 
         for mock in (patch.object(Path, "lstat", lstat), patch.object(os, "sync"),
-                     patch.multiple(u, FILES=self.files, MENU=self.menu, WEB=self.web,
+                     patch.multiple(u, __file__=str(candidate), FILES=self.files, MENU=self.menu, WEB=self.web,
                                     BASE=self.base, run=run, trusted=lambda p: None,
                                     boot_id=lambda: "first")):
             mock.start()
@@ -72,6 +84,81 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual((op / "state").read_text(), "deployed")
         self.assertNotEqual(self.old, u.snapshot())
         return op
+
+    def test_unhealthy_confirmation_keeps_the_timer_armed(self):
+        op = self.deploy()
+        self.calls.clear()
+        self.status.update(engine="adguard", services={"AdGuardHome": "active", "unbound": "active"})
+        for section, field, value in (
+            ("resolution", "filter_dns", None), ("resolution", "unbound", "0.0.0.0"),
+            ("resolution", "filter_dns", "192.168.1.1"), ("resolution", "unbound", "224.0.0.1"),
+            ("resolution", "filter_dns", 4294967294), ("services", "AdGuardHome", "inactive"),
+            ("services", "unbound", "failed"), ("ports", "filter_dns", True),
+            ("ports", "unbound", 65536), ("ports", "unbound", 53),
+        ):
+            with self.subTest(section=section, field=field, value=value), \
+                    patch.dict(self.status[section], {field: value}):
+                with self.assertRaises(ValueError):
+                    u.confirm(op)
+                self.assertEqual(u.pending(), op)
+        original = self.html
+        self.html = original.replace(b'state ok', b'state warn').replace(b'DNS operativo', b'Revisar')
+        self.html += b'<div>Lista DNS operativo</div>'
+        with self.assertRaises(ValueError):
+            u.confirm(op)
+        self.assertEqual(u.pending(), op)
+        self.assertFalse(any(call[:2] == ("systemctl", "stop") for call in self.calls))
+        self.html = original
+        for pending in ({"dns": True, "firewall": False}, {"dns": False, "firewall": True}, None):
+            with patch.dict(self.status, pending=pending), self.assertRaises(ValueError):
+                u.confirm(op)
+            self.assertEqual(u.pending(), op)
+        u.confirm(op)
+        self.assertIsNone(u.pending())
+
+    def test_incomplete_status_stops_before_deploy(self):
+        for bad in ([], {"schema_version": 1, "engine": "adguard"}, dict(self.status, ports=None)):
+            with self.subTest(bad=bad), patch.object(self, "status", bad):
+                with self.assertRaises(ValueError):
+                    u.apply(self.new, 900)
+                self.assertEqual(self.old, u.snapshot())
+                self.assertIsNone(u.pending())
+
+    def test_explicit_guard_refresh_only_accepts_unchanged_predecessor_and_keeps_backup(self):
+        guard = self.root / "nexo-upgrade"
+        guard.write_bytes(b"anterior")
+        guard.chmod(0o755)
+        old = u.inspect(guard)
+        with patch.multiple(u, GUARD=guard, PRIOR_GUARD=old["sha256"], create=True):
+            u.update_guard()
+            self.assertEqual(guard.read_bytes(), Path(u.__file__).read_bytes())
+            self.assertEqual(u.inspect(self.base / ("guard-" + old["sha256"] + ".py")), old)
+            u.update_guard()
+            guard.write_bytes(b"edicion local")
+            with self.assertRaises(ValueError):
+                u.update_guard()
+            self.assertEqual(guard.read_bytes(), b"edicion local")
+            guard.write_bytes(b"anterior")
+            self.deploy()
+            with self.assertRaisesRegex(ValueError, "pendiente"):
+                u.update_guard()
+            self.assertEqual(guard.read_bytes(), b"anterior")
+
+    def test_guard_refresh_rolls_back_when_installed_command_fails(self):
+        guard = self.root / "nexo-upgrade"
+        guard.write_bytes(b"anterior")
+        guard.chmod(0o755)
+        old = u.inspect(guard)
+
+        def reject(*args, **kwargs):
+            if args[0] == guard:
+                raise subprocess.CalledProcessError(1, args)
+            return self.real_run(*args, **kwargs)
+
+        with patch.multiple(u, GUARD=guard, PRIOR_GUARD=old["sha256"], run=reject, create=True):
+            with self.assertRaises(subprocess.CalledProcessError):
+                u.update_guard()
+            self.assertEqual(u.inspect(guard), old)
 
     def test_timer_before_write_and_ssh_loss(self):
         original = u.put

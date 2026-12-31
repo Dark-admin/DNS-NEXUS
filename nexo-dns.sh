@@ -17,7 +17,7 @@
 #     sudo bash nexo-dns.sh health       → chequeo con pruebas reales
 #     sudo bash nexo-dns.sh audit [--json]  → auditoría de seguridad sin cambios
 #     sudo menu recover ID               → revisar y recuperar un cambio interrumpido
-#     sudo bash nexo-dns.sh perf         → diagnóstico temporal de Pi-hole
+#     sudo bash nexo-dns.sh perf         → diagnóstico del motor activo
 #     sudo bash nexo-dns.sh optimize     → reaplica la optimización
 #     bash nexo-dns.sh bench --json      → mide latencia del filtro y Unbound
 #     sudo bash nexo-dns.sh security     → qué hay expuesto a internet
@@ -46,13 +46,14 @@ fi
 
 # OJO: no llamarla VERSION. /etc/os-release define VERSION y al leerlo
 # machacaría la nuestra ("nexo-dns v13 (trixie)").
-NEXO_VERSION="4.9.1"
+NEXO_VERSION="4.9.2"
 CONF=/etc/nexo-dns.conf
 UNBOUND_CONF=/etc/unbound/unbound.conf.d/pi-hole.conf
 PIHOLE_TOML=/etc/pihole/pihole.toml
 FTL_DB=/etc/pihole/pihole-FTL.db
 FTL_LOG=/var/log/pihole/FTL.log
 BACKUP_ROOT=/var/backups/nexo-dns
+SYSCTL_DNS=/etc/sysctl.d/99-nexo-dns.conf
 # AdGuard Home no tiene paquete en Debian ni en Ubuntu: su instalador oficial
 # deja un binario Go en /opt con su propio servicio systemd.
 AGH_DIR=/opt/AdGuardHome
@@ -1390,6 +1391,7 @@ find_root_hints() {
   for f in /usr/share/dns/root.hints /var/lib/unbound/root.hints /etc/unbound/root.hints; do
     [[ -s "$f" ]] && { echo "$f"; return; }
   done
+  if [[ "${1:-}" == preview ]]; then return 0; fi
   mkdir -p /var/lib/unbound
   if curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 \
      -o /var/lib/unbound/root.hints.new https://www.internic.net/domain/named.root 2>/dev/null \
@@ -1410,6 +1412,7 @@ find_root_hints() {
 }
 
 write_unbound_conf() {
+  local output="${1:-$UNBOUND_CONF}" mode="${2:-apply}"
   detect_hw
   local hints hints_line referral="" min_ttl
   if [[ -r "$UNBOUND_CONF" ]]; then
@@ -1421,12 +1424,12 @@ write_unbound_conf() {
   # que ya tenga la configuración: una instalación existente no cambia sola.
   referral=${OPT_REFERRAL:-${referral:-no}}
   min_ttl=${OPT_MIN_TTL:-$(unbound_min_ttl)}
-  hints=$(find_root_hints)
+  hints=$(find_root_hints "$mode")
   if [[ -n "$hints" ]]; then
     hints_line="    root-hints: \"$hints\""
   else
     hints_line='    # sin root.hints: se usan los servidores raíz que Unbound trae dentro'
-    warn "No hay fichero root.hints y no se ha podido descargar; se usan los internos"
+    if [[ "$mode" != preview ]]; then warn "No hay fichero root.hints y no se ha podido descargar; se usan los internos"; fi
   fi
   local anchor_line='    auto-trust-anchor-file: "/var/lib/unbound/root.key"'
   if grep -rqs 'auto-trust-anchor-file' /etc/unbound/unbound.conf.d/ \
@@ -1434,7 +1437,7 @@ write_unbound_conf() {
     anchor_line='    # auto-trust-anchor-file ya lo declara otro fichero de unbound.conf.d/'
   fi
 
-  cat > "$UNBOUND_CONF" <<EOF || return 1
+  cat > "$output" <<EOF || return 1
 ###############################################################################
 #  Unbound como resolver recursivo para Pi-hole
 #  Generado por nexo-dns.sh v$NEXO_VERSION el $(date '+%Y-%m-%d %H:%M')
@@ -1550,6 +1553,7 @@ remote-control:
     control-enable: yes
     control-interface: /run/unbound.ctl
 EOF
+  if [[ "$mode" == preview ]]; then return 0; fi
   chmod 644 "$UNBOUND_CONF" || return 1
   prune_unsupported
 }
@@ -1614,6 +1618,29 @@ dns_wait_ready() {
   return 1
 }
 
+# Una avería de red también puede producir SERVFAIL. El control con CD debe resolver.
+dnssec_check() {
+  local port="$1" answer
+  if ! answer=$(dns_query 127.0.0.1 "$port" cloudflare.com A +dnssec +adflag +nocdflag 2>/dev/null) ||
+     [[ $(dns_rcode <<<"$answer") != NOERROR ]] || ! dns_answer_has_record A 1 <<<"$answer" ||
+     ! grep -qE '^;; flags:[^;]*[[:space:]]ad([[:space:]]|;)' <<<"$answer"; then
+    err "DNSSEC sin confirmar: falta una respuesta validada de Unbound"
+    return 1
+  fi
+  ok "firma válida aceptada (flag ad)"
+  if ! answer=$(dns_query 127.0.0.1 "$port" dnssec-failed.org A +dnssec +nocdflag 2>/dev/null) ||
+     [[ $(dns_rcode <<<"$answer") != SERVFAIL ]]; then
+    err "DNSSEC sin confirmar: se esperaba SERVFAIL en dnssec-failed.org"
+    return 1
+  fi
+  if ! answer=$(dns_query 127.0.0.1 "$port" dnssec-failed.org A +dnssec +cdflag 2>/dev/null) ||
+     [[ $(dns_rcode <<<"$answer") != NOERROR ]] || ! dns_answer_has_record A 1 <<<"$answer"; then
+    err "DNSSEC sin confirmar: el control +cdflag tampoco resolvió"
+    return 1
+  fi
+  ok "dnssec-failed.org rechazado con validación y resuelto con +cdflag"
+}
+
 apply_unbound() {
   if ! unbound-checkconf >/dev/null 2>&1; then
     err "Configuración inválida:"; unbound-checkconf 2>&1 | sed 's/^/    /'
@@ -1628,13 +1655,7 @@ apply_unbound() {
   dns_wait_ready unbound "$UNBOUND_PORT" 8 \
     || { err "Unbound no resuelve en el puerto $UNBOUND_PORT"; return 1; }
 
-  local ad bad
-  ad=$(dig +dnssec cloudflare.com @127.0.0.1 -p "$UNBOUND_PORT" +time=5 +tries=2 2>/dev/null | grep -c ' ad;')
-  bad=$(dig dnssec-failed.org @127.0.0.1 -p "$UNBOUND_PORT" +time=5 +tries=2 2>/dev/null | grep -c 'status: SERVFAIL')
-  if [[ "$ad" == "1" && "$bad" == "1" ]]; then
-    ok "DNSSEC valida (firma buena → ad, firma rota → SERVFAIL)"
-  else
-    err "DNSSEC no valida como debería (ad=$ad servfail=$bad)"
+  if ! dnssec_check "$UNBOUND_PORT"; then
     err "Se revierte para no dejar activo un resolver sin validación comprobada"
     return 1
   fi
@@ -1725,6 +1746,21 @@ agh_stop_snapshot() {
   dns_touch_service "$AGH_SVC" "$AGH_YAML"
 }
 
+agh_profile_limits() {
+  # Caché en bytes (AdGuard no acepta sufijos), con la misma escala que la de
+  # Unbound. Ojo: medido en una Pi con 46 clientes, el conjunto de trabajo real
+  # cabe en 2 MB, así que esto va sobrado a propósito y no hay que agrandarlo.
+  if   (( RAM_MB <= 600  )); then cache=2097152
+  elif (( RAM_MB <= 2200 )); then cache=8388608
+  elif (( RAM_MB <= 4400 )); then cache=16777216
+  else cache=33554432
+  fi
+  # El límite por cliente solo tiene sentido de cara a internet: en una LAN un
+  # móvil sincronizando dispara ráfagas legítimas y 20 q/s las corta. En una VPS
+  # es justo lo que impide que te usen de amplificador.
+  rl=0; if (( IS_VPS )); then rl=20; fi
+}
+
 configure_adguard() {
   detect_adguard; detect_hw
   (( AGH_PRESENT )) || { warn "AdGuard Home no está instalado"; return 1; }
@@ -1742,20 +1778,8 @@ configure_adguard() {
     warn "con Unbound al lado va justo. Pi-hole pesa bastante menos aquí."
   fi
 
-  # Caché en bytes (AdGuard no acepta sufijos), con la misma escala que la de
-  # Unbound. Ojo: medido en una Pi con 46 clientes, el conjunto de trabajo real
-  # cabe en 2 MB, así que esto va sobrado a propósito y no hay que agrandarlo.
-  local cache=4194304
-  if   (( RAM_MB <= 600  )); then cache=2097152
-  elif (( RAM_MB <= 2200 )); then cache=8388608
-  elif (( RAM_MB <= 4400 )); then cache=16777216
-  elif (( RAM_MB >  4400 )); then cache=33554432
-  fi
-  # El límite por cliente solo tiene sentido de cara a internet: en una LAN un
-  # móvil sincronizando dispara ráfagas legítimas y 20 q/s las corta. En una VPS
-  # es justo lo que impide que te usen de amplificador.
-  local rl=0; (( IS_VPS )) && rl=20
-
+  local cache rl
+  agh_profile_limits
   # AdGuard escribe el YAML al parar. Toda edición va después del stop.
   if agh_setup_owned; then agh_stop_setup || return 1; fi
   agh_stop_snapshot || return 1
@@ -2391,42 +2415,153 @@ agh_panel_address() {
   fi
 }
 
-agh_terminal_setup() {
-  # La contraseña solo vive en Python. Sin argv, entorno, proxy ni redirecciones.
-  python3 -I - "$PIHOLE_PORT" "$WEB_PORT" "$AGH_SETUP_SVC" <<'PY'
-import getpass, http.client, json, re, subprocess, sys, warnings
+agh_terminal_setup() { agh_local_api setup; }
+
+agh_local_api() {
+  local action="$1" service="$AGH_SVC" web
+  case "$action" in
+    setup) service="$AGH_SETUP_SVC"; web="$WEB_PORT" ;;
+    refresh|status)
+      web=$(agh_port http address) || { err "No se reconoce el puerto web de AdGuard"; return 1; }
+      systemctl is-active --quiet "$service" || { err "AdGuard no está activo"; return 1; } ;;
+    *) return 2 ;;
+  esac
+  # Solo se guarda el resumen numérico. Contraseña en el terminal, nunca en argv ni en disco.
+  python3 -I - "$PIHOLE_PORT" "$web" "$service" "$action" /run/nexo-dns-adguard-lists.json <<'PY'
+import base64, getpass, http.client, json, os, re, subprocess, sys, tempfile, time, warnings
+from datetime import datetime, timedelta, timezone
 
 warnings.simplefilter("error", getpass.GetPassWarning)
+dns_port, web, service, action, report = sys.argv[1:]
+port = 3000 if action == "setup" else int(web)
+host = "127.0.0.1"
+
+
+def request(method, path, data=None):
+    conn = http.client.HTTPConnection(host, port, timeout=20)
+    try:
+        conn.connect()
+        # Comprobar el extremo servidor de cada conexión antes de enviar datos.
+        pid = subprocess.check_output(["systemctl", "show", "--property=MainPID", "--value",
+                                       service], text=True, timeout=5).strip()
+        peer = "%s:%d" % (host, conn.sock.getsockname()[1])
+        sockets = subprocess.check_output(["ss", "-tnpH"], text=True, timeout=5)
+        if not pid.isdecimal() or int(pid) <= 0 or not any(
+            row[3:5] == ["%s:%d" % (host, port), peer] and re.search(r"pid=" + pid + r"[,)]", line)
+            for line in sockets.splitlines() for row in [line.replace("[::ffff:127.0.0.1]", host).split()]
+        ):
+            sys.exit("No se pudo autenticar el proceso local de AdGuard.")
+        headers = {"Content-Type": "application/json"}
+        if action != "setup":
+            headers["Authorization"] = "Basic " + base64.b64encode((user + ":" + password).encode()).decode()
+        conn.request(method, "/control/" + path, json.dumps(data).encode() if data is not None else None, headers)
+        response = conn.getresponse()
+        if response.status != 200:
+            sys.exit("AdGuard respondió HTTP %d. Operación sin verificar." % response.status)
+        if action == "setup":
+            return
+        raw = response.read(1048577)
+        if len(raw) > 1048576:
+            raise ValueError
+        result = json.loads(raw)
+        if not isinstance(result, dict):
+            raise ValueError
+        return result
+    finally:
+        conn.close()
+
+
+def number(value):
+    if type(value) is not int or value < 0:
+        raise ValueError
+    return value
+
+
+def lists():
+    status = request("GET", "filtering/status")
+    rows = status["filters"]
+    if not isinstance(rows, list):
+        raise ValueError
+    hours = number(status["interval"])
+    now = datetime.now(timezone.utc)
+    active = stale = unknown = rules = last = 0
+    for entry in rows:
+        if type(entry["enabled"]) is not bool:
+            raise ValueError
+        if not entry["enabled"]:
+            continue
+        active += 1
+        rules += number(entry["rules_count"])
+        try:
+            stamp = re.sub(r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), entry["last_updated"])
+            when = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            if not when.tzinfo or when.year < 1970 or when > now:
+                raise ValueError
+            last = max(last, int(when.timestamp()))
+            if hours and now - when > timedelta(hours=hours):
+                stale += 1
+        except (KeyError, TypeError, ValueError, OverflowError):
+            unknown += 1
+    return dict(active=active, disabled=len(rows) - active, stale=stale, unknown=unknown,
+                rules=rules, latest=last, checked=int(time.time()), interval=hours)
+
+
+def publish(summary):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(report))
+    try:
+        with os.fdopen(fd, "w") as dest:
+            json.dump(summary, dest)
+        os.replace(tmp, report)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+lists_verified = False
 try:
+    if action != "setup":
+        # Una lectura fallida no debe dejar vigente un informe anterior.
+        try:
+            os.unlink(report)
+        except FileNotFoundError:
+            pass
     print("Usuario administrador: ", end="", flush=True)
     with open("/dev/tty", encoding="utf-8") as tty:
         user = tty.readline().strip()
     password = getpass.getpass("Contraseña de AdGuard: ")
-    if not user or not password or password != getpass.getpass("Repite la contraseña: "):
-        sys.exit("Faltan datos o las contraseñas no coinciden.")
-    conn = http.client.HTTPConnection("127.0.0.1", 3000, timeout=20)
-    conn.connect()
-    # Verificar el dueño del extremo servidor de ESTA conexión antes del POST.
-    pid = subprocess.check_output(["systemctl", "show", "--property=MainPID", "--value",
-                                   sys.argv[3]], text=True).strip()
-    peer = "127.0.0.1:%d" % conn.sock.getsockname()[1]
-    sockets = subprocess.check_output(["ss", "-tnpH"], text=True)
-    if not pid.isdecimal() or int(pid) <= 0 or not any(
-        row[3:5] == ["127.0.0.1:3000", peer] and re.search(r"pid=" + pid + r"[,)]", line)
-        for line in sockets.splitlines() for row in [line.split()]
-    ):
-        sys.exit("No se pudo autenticar el proceso local de AdGuard.")
-    data = {"username": user, "password": password, "language": "es",
-            "dns": {"ip": "127.0.0.1", "port": int(sys.argv[1])},
-            "web": {"ip": "127.0.0.1", "port": int(sys.argv[2])}}
-    conn.request("POST", "/control/install/configure", json.dumps(data).encode(),
-                 {"Content-Type": "application/json"})
-    status = conn.getresponse().status
-    conn.close()
-    if status != 200:
-        sys.exit("AdGuard rechazó el alta (HTTP %d). Revisa los puertos y la contraseña." % status)
+    if not user or ":" in user or not password:
+        sys.exit("Se requieren usuario y contraseña en la terminal local.")
+    if action == "setup":
+        if password != getpass.getpass("Repite la contraseña: "):
+            sys.exit("Las contraseñas no coinciden.")
+        request("POST", "install/configure", {"username": user, "password": password, "language": "es",
+                "dns": {"ip": host, "port": int(dns_port)}, "web": {"ip": host, "port": int(web)}})
+    else:
+        before = after = lists()
+        if action == "refresh":
+            reply = request("POST", "filtering/refresh", {"whitelist": False, "force": False})
+            updated = number(reply["updated"])
+            after = lists()
+            print("Actualizadas: %d" % updated if updated else "Sin cambios informados por AdGuard")
+            print("Reglas activas según la API: %d → %d" % (before["rules"], after["rules"]))
+        print("Activas: {active} · Desactivadas: {disabled} · Fuera de intervalo: {stale} · Sin fecha: {unknown}".format(**after))
+        try:
+            publish(after)
+            lists_verified = True
+        except OSError:
+            print("No se pudo guardar el resumen para el panel.")
+        if action == "status":
+            stats = request("GET", "stats")
+            print("Ventana de AdGuard · Consultas: %d · Bloqueadas: %d" %
+                  (number(stats["num_dns_queries"]), number(stats["num_blocked_filtering"])))
 except (Exception, KeyboardInterrupt):
-    sys.exit("Alta cancelada o fallida. Se requiere una terminal segura y la API local compatible.")
+    sys.exit("Operación sin verificar. Comprueba la terminal y la API local de AdGuard.")
+finally:
+    if action != "setup" and not lists_verified:
+        try:
+            publish({"failed": int(time.time())})
+        except OSError:
+            pass
 PY
 }
 
@@ -2559,15 +2694,36 @@ dns_activate_engine() {
   dns_finish_firewall && dns_verify_lan && dns_save_conf
 }
 
-apply_sysctl_dns() {
-  cat > /etc/sysctl.d/99-nexo-dns.conf <<'EOF'
-# Buffers UDP: sin esto Unbound no puede aplicar so-rcvbuf/so-sndbuf y lo
-# registra como error en cada arranque. Esto SÍ afecta al DNS (que es UDP).
+sysctl_dns_matches() {
+  local value
+  value=$(sysctl -n net.core.rmem_max) && [[ "$value" == 4194304 ]] &&
+    value=$(sysctl -n net.core.wmem_max) && [[ "$value" == 4194304 ]] &&
+    value=$(sysctl -n net.core.netdev_max_backlog) && [[ "$value" == 2048 ]]
+}
+
+sysctl_dns_profile() {
+  cat <<'EOF'
+# Buffers UDP para Unbound.
 net.core.rmem_max = 4194304
 net.core.wmem_max = 4194304
 net.core.netdev_max_backlog = 2048
 EOF
-  sysctl -q --system 2>/dev/null || true
+}
+
+sysctl_dns_current() {
+  [[ -f "$SYSCTL_DNS" && ! -L "$SYSCTL_DNS" ]] &&
+    sysctl_dns_profile | cmp -s - "$SYSCTL_DNS" && sysctl_dns_matches
+}
+
+apply_sysctl_dns() {
+  local tmp
+  tmp=$(mktemp "$SYSCTL_DNS.XXXXXX") || return 1
+  sysctl_dns_profile > "$tmp" || { rm -f -- "$tmp"; return 1; }
+  if ! chmod 644 "$tmp" || ! mv -fT -- "$tmp" "$SYSCTL_DNS"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  sysctl -q -p "$SYSCTL_DNS" && sysctl_dns_matches
 }
 
 # ══════════════════════════════════════════════════════════ INSTALACIÓN ════════
@@ -2664,7 +2820,7 @@ do_install() {
   dns_transaction "unbound pihole-FTL $AGH_SVC" dns_install "$target" || result=$?
   if (( result != 0 )); then pause; return "$result"; fi
   load_conf
-  apply_sysctl_dns
+  apply_sysctl_dns || { warn "DNS instalado. No se pudo comprobar sysctl"; result=1; }
   install_menu_shortcuts /usr/local/bin "${BASH_SOURCE[0]}" || warn "Puedes abrir el panel con sudo bash $0"
 
   if (( IS_VPS )); then
@@ -2688,6 +2844,7 @@ do_install() {
     warn "En el DHCP de tu router pon $LISTEN_IP como único DNS para los clientes."
   fi
   pause
+  return "$result"
 }
 
 dns_install() {
@@ -2766,6 +2923,64 @@ change_unbound_port() {
   return "$result"
 }
 
+# Solo admitimos el destino único que gestiona Nexo. Una lista especial, un
+# fichero o un destino por cliente exigen revisar el perfil por separado.
+agh_target_line() {
+  valid_port "$1" && agh_no_client_upstreams || return 1
+  # Solo la forma de bloque que escribe AdGuard. Una línea en blanco o un
+  # comentario no terminan una lista. Ante claves repetidas no se toca el YAML.
+  awk -v target="127.0.0.1:$1" '
+    /^[[:space:]]*(#|$)/ { next }
+    { sub(/[[:space:]]+#.*$/, ""); sub(/[[:space:]]+$/, "") }
+    /^[^[:space:]-]/ {
+      dns=($0=="dns:"); if (dns) sections++
+      if (!dns && $0 ~ /^["\047]?dns["\047]?[[:space:]]*:/) bad=1
+      key=""; next
+    }
+    !dns { next }
+    /^  [^[:space:]-]/ {
+      if ($0 !~ /^  [a-zA-Z_][a-zA-Z_0-9]*:/) bad=1
+      key=$1
+      if (key=="upstream_dns:" && (++up>1 || NF!=1)) bad=1
+      if (key=="fallback_dns:" && (++fb>1 || $0 !~ /^  fallback_dns:([ ]*\[\])?$/)) bad=1
+      if (key=="upstream_dns_file:" && (++file>1 || $0 !~ /^  upstream_dns_file:([ ]*(""|\047\047))?$/)) bad=1
+      next
+    }
+    key=="fallback_dns:" || key=="upstream_dns_file:" { bad=1 }
+    key=="upstream_dns:" {
+      if (line || $0 !~ /^  (  )?- +/) bad=1
+      sub(/^  (  )?- +/, "")
+      if ($0!=target && $0!="\"" target "\"" && $0!="\047" target "\047") bad=1
+      line=NR
+    }
+    END { if (bad || sections!=1 || !line) exit 1; print line }
+  ' "$AGH_YAML"
+}
+
+agh_local_target() { agh_target_line "$1" >/dev/null; }
+
+# El validador puede migrar el YAML y escribir en su directorio de trabajo.
+agh_replace_checked() {
+  local staged="$1" target="$2" validation_dir="$txn_dir/validate-adguard"
+  mkdir -- "$validation_dir" &&
+    cp -p -- "$staged" "$validation_dir/AdGuardHome.yaml" &&
+    AGH_YAML="$validation_dir/AdGuardHome.yaml" agh_validate_config "$validation_dir/AdGuardHome.yaml" "$validation_dir" || return 1
+  dns_touch_service "$AGH_SVC" "$AGH_YAML"
+  fw_replace_file "$staged" "$target"
+}
+
+agh_change_upstream_port() {
+  local old="$1" target line staged="$txn_dir/upstream.yaml"
+  dns_touch_engine
+  agh_stop_snapshot && line=$(agh_target_line "$old") ||
+    { err "No se pudo confirmar el destino local al detener AdGuard"; return 1; }
+  target=$(realpath -e -- "$AGH_YAML") && cp -p -- "$target" "$staged" &&
+    sed "${line}s/127[.]0[.]0[.]1:$old/127.0.0.1:$UNBOUND_PORT/" "$target" > "$staged" &&
+    AGH_YAML="$staged" agh_local_target "$UNBOUND_PORT" &&
+    agh_replace_checked "$staged" "$target" &&
+    systemctl start "$AGH_SVC" && dns_verify_engine "$PIHOLE_PORT"
+}
+
 dns_change_unbound() {
   local np="$1" src="${2:-}" old="$UNBOUND_PORT" svc
   svc=$(engine_svc)
@@ -2778,6 +2993,10 @@ dns_change_unbound() {
       err "El filtro está activo pero Nexo no puede actualizar su upstream"
       return 1
     fi
+    if [[ "$ENGINE" == adguard ]] && engine_ready && ! agh_local_target "$old"; then
+      err "AdGuard no usa exclusivamente el Unbound local anterior. Revisa sus destinos antes de cambiar el puerto."
+      return 1
+    fi
     dns_prepare_firewall_port "$np" udp || return 1
   fi
   dns_touch_service unbound "$UNBOUND_CONF"
@@ -2788,8 +3007,13 @@ dns_change_unbound() {
   fi
   UNBOUND_PORT="$np"
   apply_unbound || return 1
-  if [[ "$np" != "$old" ]] && engine_ready; then dns_apply_engine || return 1; fi
-  dns_finish_firewall && dns_restore_activity "$svc" unbound && dns_save_conf || return 1
+  if [[ "$np" != "$old" ]] && engine_ready; then
+    if [[ "$ENGINE" == adguard ]]; then agh_change_upstream_port "$old" || return 1
+    else dns_apply_engine || return 1; fi
+  fi
+  dns_finish_firewall || return 1
+  if (( txn_active[$svc] )); then dns_verify_lan || return 1; fi
+  dns_restore_activity "$svc" unbound && dns_save_conf || return 1
   ok "Unbound configurado en 127.0.0.1#$np"
 }
 
@@ -2799,8 +3023,9 @@ dns_change_unbound() {
 engine_set_dns_port() {
   local p="$1"
   if [[ "$ENGINE" == adguard ]]; then
-    agh_stop_snapshot || return 1
-    agh_set dns port "$p" && agh_validate_config || return 1
+    local target staged="$txn_dir/dns-port.yaml"
+    agh_stop_snapshot && target=$(realpath -e -- "$AGH_YAML") && cp -p -- "$target" "$staged" &&
+      AGH_YAML="$staged" agh_set dns port "$p" && agh_replace_checked "$staged" "$target" || return 1
     systemctl start "$AGH_SVC" 2>/dev/null || return 1
   else
     ph_set dns.port "$p" || return 1
@@ -2839,7 +3064,7 @@ dns_change_filter_port() {
   sleep 3
   dns_verify_engine "$np" || return 1
   PIHOLE_PORT="$np"
-  dns_finish_firewall && dns_restore_activity "$(engine_svc)" && dns_save_conf || return 1
+  dns_finish_firewall && dns_verify_lan && dns_restore_activity "$(engine_svc)" && dns_save_conf || return 1
   ok "$(engine_name) configurado para el puerto $np"
 }
 
@@ -3521,7 +3746,7 @@ for (name, rrtype), _ in sorted(pairs.items(), key=lambda item: (-item[1], item[
 
 prewarm_cache() {
   local top=${1:-100} days=${2:-7} engine port pairs name type answer status
-  local warmed=0 negative=0 failed=0 skipped=0 deadline=$((SECONDS + 90))
+  local warmed=0 negative=0 failed=0 skipped=0 discarded=0 deadline=$((SECONDS + 90))
   if ! [[ "$top" =~ ^[1-9][0-9]{0,2}$ && "$days" =~ ^[1-9][0-9]?$ ]] || (( top > 250 || days > 30 )); then
     echo 'Precalentado: se espera un máximo de 1–250 pares y 1–30 días' >&2; return 2
   fi
@@ -3549,10 +3774,10 @@ prewarm_cache() {
   fi
   [[ -n "$pairs" ]] || { echo "Sin historial utilizable de $engine"; return 0; }
   while IFS='|' read -r name type; do
-    case "$type" in A|AAAA|HTTPS|SVCB) ;; *) continue ;; esac
-    valid_dns_name "$name" || continue
+    case "$type" in A|AAAA|HTTPS|SVCB) ;; *) discarded=$((discarded+1)); continue ;; esac
+    valid_dns_name "$name" "$type" || { discarded=$((discarded+1)); continue; }
     name=${name%.}
-    case "${name,,}" in *.local|*.lan|*.home.arpa|*.localhost|*.internal) continue ;; esac
+    case "${name,,}" in *.local|*.lan|*.home.arpa|*.localhost|*.internal) discarded=$((discarded+1)); continue ;; esac
     if (( SECONDS >= deadline )); then skipped=$((skipped + 1)); continue; fi
     if answer=$(dns_query 127.0.0.1 "$port" "$name" "$type"); then
       status=$(dns_rcode <<<"$answer")
@@ -3568,8 +3793,8 @@ prewarm_cache() {
     fi
     sleep 0.15
   done <<<"$pairs"
-  printf 'precalentados: %d  negativos: %d  fallidos: %d  diferidos: %d (%s, puerto %s)\n' \
-    "$warmed" "$negative" "$failed" "$skipped" "$engine" "$port"
+  printf 'precalentados: %d  negativos: %d  fallidos: %d  diferidos: %d  descartados: %d (%s, puerto %s)\n' \
+    "$warmed" "$negative" "$failed" "$skipped" "$discarded" "$engine" "$port"
   (( failed == 0 ))
 }
 
@@ -3682,9 +3907,9 @@ agh_add_filter() {   # $1 copia del YAML · $2 url · $3 nombre
         }
       } else if (inblk) {
         if ($0 ~ /^ *-[[:space:]]/) indent=substr($0, 1, index($0, "-")-1)
-        if ($0 ~ /^[[:space:]]*url:[[:space:]]*/) {
+        if ($0 ~ /^[[:space:]]*(-[[:space:]]+)?url:/) {
           value=$0
-          sub(/^[[:space:]]*url:[[:space:]]*/, "", value)
+          sub(/^[[:space:]]*(-[[:space:]]+)?url:[[:space:]]*/, "", value)
           sub(/[[:space:]]+#.*$/, "", value)
           sub(/[[:space:]]+$/, "", value)
           if (value == url || value == quote(url) || value == "\"" url "\"") {
@@ -3727,8 +3952,22 @@ choose_blocklists() {
   fi
 }
 
+# Comprueba primero la copia en caliente. Tras parar se revalida la definitiva.
+agh_lists_needed() (
+  local tmp entry rc
+  tmp=$(mktemp) || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  cp -- "$AGH_YAML" "$tmp" || return 1
+  for entry in "$@"; do
+    rc=0
+    agh_add_filter "$tmp" "${entry%%|*}" "${entry##*|}" || rc=$?
+    if (( rc != 2 )); then return "$rc"; fi
+  done
+  return 2
+)
+
 dns_add_adguard_lists() {
-  local target staged snapshot validation_dir entry url name result
+  local target staged snapshot entry url name result
   local -a added_names=()
   staged="$txn_dir/adguard-lists.yaml"
   backup_begin_stop "$txn_dir" || return 1
@@ -3749,13 +3988,7 @@ dns_add_adguard_lists() {
     esac
   done
   if (( ${#added_names[@]} )); then
-    # El validador puede migrar el YAML y tocar archivos de su directorio.
-    validation_dir="$txn_dir/validate-adguard"
-    mkdir -- "$validation_dir" &&
-      cp -p -- "$staged" "$validation_dir/AdGuardHome.yaml" &&
-      agh_validate_config "$validation_dir/AdGuardHome.yaml" "$validation_dir" || return 1
-    dns_touch_service "$AGH_SVC" "$AGH_YAML"
-    fw_replace_file "$staged" "$target" || return 1
+    agh_replace_checked "$staged" "$target" || return 1
   fi
   if (( txn_active[$AGH_SVC] )); then
     systemctl start "$AGH_SVC" || return 1
@@ -3794,20 +4027,34 @@ manage_lists_adguard() {
     "$AGH_YAML" 2>/dev/null || true
   echo
   echo "    1) Añadir paquete original (OISD Big, Multi, Threat Intelligence y AdGuard DNS)"
-  echo "    2) Recargar listas (reinicia AdGuard)"
+  echo "    2) Reiniciar AdGuard y comprobar DNS"
   echo "    3) Elegir una lista del catálogo"
+  echo "    4) Actualizar listas por la API local, sin reiniciar"
+  echo "    5) Consultar listas y estadísticas por la API local"
   echo "    0) Volver"
   local o; o=$(ask "Opción:")
   case "$o" in
     1|3)
       local -a selected
       choose_blocklists "$o" selected || return 0
+      local rc=0
+      agh_lists_needed "${selected[@]}" || rc=$?
+      if (( rc == 2 )); then info "No había ninguna nueva que añadir"; return 0; fi
+      (( rc == 0 )) || { err "No se pudieron comprobar las listas"; return 1; }
       dns_transaction "$AGH_SVC" dns_add_adguard_lists "${selected[@]}" || {
         err "No se pudieron aplicar las listas de AdGuard"
         return 1
       }
       ;;
-    2) systemctl restart "$AGH_SVC" 2>/dev/null && ok "AdGuard reiniciado" || err "No se pudo reiniciar" ;;
+    2)
+      yes_no "¿Reiniciar AdGuard? Se interrumpirá el DNS brevemente." || return 0
+      systemctl restart "$AGH_SVC" || { err "No se pudo reiniciar AdGuard"; return 1; }
+      dns_verify_engine "$PIHOLE_PORT" && dns_verify_lan || return 1
+      ok "AdGuard reiniciado y DNS comprobado" ;;
+    4)
+      yes_no "¿Solicitar la actualización normal de las listas activas?" || return 0
+      agh_local_api refresh && dns_verify_engine "$PIHOLE_PORT" && dns_verify_lan ;;
+    5) agh_local_api status ;;
     *) : ;;
   esac
 }
@@ -3919,8 +4166,11 @@ status_dns_sample() {
 
 status_json() {
   need python3 || { err "status --json necesita python3" >&2; return 2; }
-  local service filter unbound block
-  local -a services=()
+  local service filter unbound block pending_dns=0 pending_fw=0
+  local -a services=() lan=()
+  [[ -z $(dns_pending) ]] || pending_dns=1
+  if [[ -e "$FW_GUARD" || -L "$FW_GUARD" ]]; then pending_fw=1; fi
+  agh_lan_addresses lan 2>/dev/null || lan=()
   for service in unbound pihole-FTL "$AGH_SVC" tailscaled; do
     services+=("$service" "$(status_service_state "$service")")
   done
@@ -3928,16 +4178,19 @@ status_json() {
   filter=$(status_dns_sample google.com "$PIHOLE_PORT" -r +time=2 +tries=1)
   block=$(status_dns_sample doubleclick.net "$PIHOLE_PORT" -r +time=1 +tries=1)
   python3 - "$ENGINE" "$LISTEN_IP" "$PIHOLE_PORT" "$UNBOUND_PORT" "$WEB_PORT" \
-    "$filter" "$unbound" "$block" "${services[@]}" <<'PY'
+    "$filter" "$unbound" "$block" "$pending_dns" "$pending_fw" "${lan[*]}" "${services[@]}" <<'PY'
 import json
 import sys
 
 engine, ip, dns_port, unbound_port, web_port, filtered, unbound, block = sys.argv[1:9]
-services = sys.argv[9:]
+pending_dns, pending_fw, addresses = sys.argv[9:12]
+services = sys.argv[12:]
 print(json.dumps({
     "schema_version": 1,
     "engine": engine,
     "listen_ip": ip or None,
+    "lan_addresses": addresses.split()[:8],
+    "pending": {"dns": pending_dns == "1", "firewall": pending_fw == "1"},
     "ports": {"filter_dns": int(dns_port), "unbound": int(unbound_port), "web": int(web_port)},
     "services": dict(zip(services[::2], services[1::2])),
     "resolution": {"filter_dns": filtered or None, "unbound": unbound or None,
@@ -4008,6 +4261,39 @@ show_status() {
   pause
 }
 
+agh_recent_activity() {
+  python3 -I - "$AGH_LOG" <<'PY'
+import ipaddress, json, os, sys
+
+try:
+    with open(sys.argv[1], "rb") as source:
+        end = source.seek(0, os.SEEK_END)
+        offset = max(0, end - 4 * 1024 * 1024)
+        source.seek(offset)
+        rows = source.read(end - offset).splitlines()
+except OSError:
+    sys.exit(1)
+partial = bool(offset) or len(rows) > 20000
+clients = set()
+count = 0
+for row in rows[-20000:]:
+    if not row.strip():
+        continue
+    try:
+        ip = json.loads(row)["IP"]
+        if not isinstance(ip, str):
+            raise ValueError
+        clients.add(ipaddress.ip_address(ip))
+        count += 1
+    except (ValueError, KeyError, TypeError, RecursionError):
+        partial = True
+if partial and not count:
+    sys.exit(1)
+suffix = "+" if partial else ""
+print(str(count) + suffix, str(len(clients)) + suffix)
+PY
+}
+
 health_check() {
   clear_screen; step "Chequeo con pruebas reales"
   local fails=0 d o s t
@@ -4021,15 +4307,7 @@ health_check() {
     else printf "    ${RED}✗${NC} %-18s %s\n" "$d" "${s:-sin respuesta} · sin A utilizable"; fails=$((fails+1)); fi
   done
   echo; echo "  ${BLD}DNSSEC${NC}"
-  o=$(dns_query 127.0.0.1 "$UNBOUND_PORT" cloudflare.com A +dnssec 2>/dev/null) || o=""
-  if [[ $(dns_rcode <<<"$o") == NOERROR ]] && dns_answer_has_record A <<<"$o" \
-      && grep -qE '^;; flags:[^;]*[[:space:]]ad([[:space:]]|;)' <<<"$o"; then
-    echo "    ${GRN}✓${NC} firma válida aceptada (flag ad)"
-  else echo "    ${RED}✗${NC} falta respuesta validada de Unbound"; fails=$((fails+1)); fi
-  o=$(dns_query 127.0.0.1 "$UNBOUND_PORT" dnssec-failed.org A 2>/dev/null) || o=""
-  s=$(dns_rcode <<<"$o")
-  [[ "$s" == "SERVFAIL" ]] && echo "    ${GRN}✓${NC} dnssec-failed.org rechazado" \
-    || { echo "    ${RED}✗${NC} dnssec-failed.org dio ${s:-sin respuesta} (se esperaba SERVFAIL)"; fails=$((fails+1)); }
+  dnssec_check "$UNBOUND_PORT" || fails=$((fails+1))
   show_root_zone_status
   echo; echo "  ${BLD}Filtrado${NC}"
   for d in doubleclick.net googleadservices.com; do
@@ -4050,22 +4328,25 @@ health_check() {
   # ── ¿Lo está usando alguien? ──
   # El fallo más común no es la config: es que el router siga repartiendo
   # su propio DNS y este servidor esté de adorno.
-  if [[ -r "$FTL_DB" ]] || [[ "$ENGINE" == adguard && -r "$AGH_LOG" ]]; then
-    echo; echo "  ${BLD}¿Lo usa alguien?${NC}"
-    local qn cl
-    if [[ "$ENGINE" == adguard && -r "$AGH_LOG" ]]; then
-      # AdGuard no usa SQLite: el registro es JSON, una consulta por línea. Se
-      # mira solo la cola; recorrerlo entero en una Pi 3 se nota y no aporta.
-      local tail_log; tail_log=$(tail -n 20000 "$AGH_LOG" 2>/dev/null)
-      qn=$(wc -l <<<"$tail_log" | tr -d ' ')
-      cl=$(grep -oE '"IP":"[^"]+"' <<<"$tail_log" 2>/dev/null | sort -u | wc -l | tr -d ' ')
-      echo "    ${qn:-0} consultas recientes de ${cl:-0} cliente(s)"
+  echo; echo "  ${BLD}¿Lo usa alguien?${NC}"
+  local qn="" cl=""
+  if [[ "$ENGINE" == adguard ]]; then
+    if [[ -f "$AGH_LOG" && -r "$AGH_LOG" ]] && read -r qn cl < <(agh_recent_activity); then
+      echo "    $qn consultas recientes de $cl cliente(s) · + indica una muestra parcial"
     else
-      qn=$(pihole-FTL sqlite3 "$FTL_DB" "SELECT COUNT(*) FROM query_storage WHERE timestamp > strftime('%s','now','-1 day');" 2>/dev/null)
-      cl=$(pihole-FTL sqlite3 "$FTL_DB" "SELECT COUNT(DISTINCT client) FROM query_storage WHERE timestamp > strftime('%s','now','-1 day');" 2>/dev/null)
-      echo "    ${qn:-0} consultas de ${cl:-0} cliente(s) en 24 h"
+      warn "AdGuard sin datos de consultas verificables"
     fi
-    if [[ "${cl:-0}" -le 2 ]]; then
+  elif [[ -r "$FTL_DB" ]]; then
+    qn=$(pihole-FTL sqlite3 "$FTL_DB" "SELECT COUNT(*) FROM query_storage WHERE timestamp > strftime('%s','now','-1 day');" 2>/dev/null) || qn=""
+    cl=$(pihole-FTL sqlite3 "$FTL_DB" "SELECT COUNT(DISTINCT client) FROM query_storage WHERE timestamp > strftime('%s','now','-1 day');" 2>/dev/null) || cl=""
+    if [[ "$qn" =~ ^[0-9]+$ && "$cl" =~ ^[0-9]+$ ]]; then
+      echo "    $qn consultas de $cl cliente(s) en 24 h"
+    else
+      warn "Pi-hole sin datos de consultas verificables"
+    fi
+  fi
+  if [[ "$qn" =~ ^[0-9]+$ && "$cl" =~ ^[0-9]+$ ]]; then
+    if (( cl <= 2 )); then
       echo "    ${YEL}!${NC} Muy pocos clientes."
       if (( IS_VPS )); then
         echo "      ${DIM}En una VPS los equipos entran por Tailscale: revisa que${NC}"
@@ -4150,45 +4431,66 @@ bench_json_warnings() {
 
 # `dig` mide el intercambio DNS. El primer pase refleja la caché que ya
 # existe y las repeticiones permiten observar el comportamiento en caliente.
+BENCH_PAIRS=('example.com A' 'wikipedia.org A' 'cloudflare.com AAAA' 'iana.org A')
+
+# Una observación por consulta, sin registrar el dominio ni la respuesta.
+bench_observe() {
+  local server=$1 port=$2 pair=$3 units=$4 deadline=$5
+  local name=${pair% *} type=${pair##* } answer outcome=other duration=- stale=0 unit=msec
+  local -a flags=()
+  if (( SECONDS >= deadline )); then echo 'skipped - 0'; return; fi
+  if [[ "$units" == us ]]; then unit=usec; flags=(-u); fi
+  if answer=$(dns_query "$server" "$port" "$name" "$type" "${flags[@]}" 2>/dev/null); then
+    if grep -Eq '^;{1,2}[[:space:]]+EDE: (3|19)([[:space:]]|$)' <<<"$answer"; then stale=1; fi
+    case "$(dns_rcode <<<"$answer")" in
+      NOERROR)
+        if dns_answer_has_record "$type" <<<"$answer"; then
+          duration=$(awk -v unit="$unit" '/^;; Query time: [0-9]+ / && $5==unit {print $4; exit}' <<<"$answer")
+          if [[ "$duration" =~ ^[0-9]+$ ]]; then outcome=noerror; else duration=-; fi
+        else outcome=nodata; fi ;;
+      NXDOMAIN) outcome=nxdomain ;;
+      SERVFAIL) outcome=servfail ;;
+    esac
+  elif [[ $? == 9 ]]; then outcome=timeout; fi
+  printf '%s %s %d\n' "$outcome" "$duration" "$stale"
+  sleep 0.10
+}
+
 bench_phase() {
   local json=$1 layer=$2 server=$3 port=$4 phase=$5 rounds=$6 units=$7; shift 7
-  local pair name type answer code duration rc round display_unit=msec
-  local total=0 noerror=0 nodata=0 nxdomain=0 servfail=0 timeout=0 other=0 ede_stale=0
-  local deadline=$((SECONDS + 60)) skipped=0 p50=null p95=null p99=null
-  local -a times=() query_flags=()
-  if [[ "$units" == us ]]; then display_unit=usec; query_flags=(-u); fi
+  local round pair deadline=$((SECONDS + 60))
+  local -a observations=()
   for (( round=0; round<rounds; round++ )); do
     for pair; do
-      if (( SECONDS >= deadline )); then skipped=$((skipped + 1)); continue; fi
-      name=${pair% *}; type=${pair##* }
-      total=$((total + 1))
-      if answer=$(dns_query "$server" "$port" "$name" "$type" "${query_flags[@]}" 2>/dev/null); then
-        if grep -Eq '^;{1,2}[[:space:]]+EDE: (3|19)([[:space:]]|$)' <<<"$answer"; then
-          ede_stale=$((ede_stale + 1))
-        fi
-        code=$(dns_rcode <<<"$answer")
-        case "$code" in
-          NOERROR)
-            if dns_answer_has_record "$type" <<<"$answer"; then
-              duration=$(awk -v unit="$display_unit" '/^;; Query time: [0-9]+ / && $5==unit {print $4; exit}' <<<"$answer")
-              if [[ "$duration" =~ ^[0-9]+$ ]]; then
-                times+=("$duration"); noerror=$((noerror + 1))
-              else other=$((other + 1)); fi
-            else nodata=$((nodata + 1)); fi ;;
-          NXDOMAIN) nxdomain=$((nxdomain + 1)) ;;
-          SERVFAIL) servfail=$((servfail + 1)) ;;
-          *) other=$((other + 1)) ;;
-        esac
-      else
-        rc=$?
-        if (( rc == 9 )); then timeout=$((timeout + 1)); else other=$((other + 1)); fi
-      fi
-      sleep 0.10
+      observations+=("$(bench_observe "$server" "$port" "$pair" "$units" "$deadline")")
     done
   done
+  bench_report "$json" "$layer" "$server" "$port" "$phase" "$units" "${observations[@]}"
+}
+
+bench_report() {
+  local json=$1 layer=$2 server=$3 port=$4 phase=$5 units=$6; shift 6
+  local observation outcome duration stale maximum=-
+  local total=0 noerror=0 nodata=0 nxdomain=0 servfail=0 timeout=0 other=0 ede_stale=0
+  local skipped=0 p50=null p95=null p99=null
+  local -a times=()
+  for observation; do
+    read -r outcome duration stale <<<"$observation"
+    if [[ "$outcome" == skipped ]]; then skipped=$((skipped + 1)); continue; fi
+    total=$((total + 1))
+    [[ "$stale" == 1 ]] && ede_stale=$((ede_stale + 1))
+    case "$outcome" in
+      noerror) times+=("$duration"); noerror=$((noerror + 1)) ;;
+      nodata) nodata=$((nodata + 1)) ;;
+      nxdomain) nxdomain=$((nxdomain + 1)) ;;
+      servfail) servfail=$((servfail + 1)) ;;
+      timeout) timeout=$((timeout + 1)) ;;
+      *) other=$((other + 1)) ;;
+    esac
+  done
   if (( noerror )); then
-    read -r p50 p95 p99 < <(printf '%s\n' "${times[@]}" | sort -n | awk '
-      {values[NR]=$1} END {print values[int((NR*50+99)/100)], values[int((NR*95+99)/100)], values[int((NR*99+99)/100)]}')
+    read -r p50 p95 p99 maximum < <(printf '%s\n' "${times[@]}" | sort -n | awk '
+      {values[NR]=$1} END {print values[int((NR*50+99)/100)], values[int((NR*95+99)/100)], values[int((NR*99+99)/100)], values[NR]}')
   fi
   local -a notes=()
   local warnings_json="" note
@@ -4203,8 +4505,15 @@ bench_phase() {
       "$layer" "$server" "$port" "$phase" "$total" "$noerror" "$nodata" "$nxdomain" "$servfail" "$timeout" "$other" "$skipped" \
       "$noerror" "$ede_stale" "$units" "$p50" "$units" "$p95" "$units" "$p99" "$warnings_json"
   else
-    printf '%s %s:%s · %s · %s/%s útiles · p50/p95/p99 %s/%s/%s %s\n' \
-      "$layer" "$server" "$port" "$phase" "$noerror" "$total" "${p50/null/-}" "${p95/null/-}" "${p99/null/-}" "$units"
+    if [[ "${paired_perf:-0}" == 1 ]]; then
+      printf '%s · %s · %s/%s útiles · máximo %s %s' "$layer" "$phase" "$noerror" "$total" "$maximum" "$units"
+      if (( noerror >= 20 )); then printf ' · p50 %s · p95 %s %s' "$p50" "$p95" "$units"; fi
+      if (( noerror >= 100 )); then printf ' · p99 %s %s' "$p99" "$units"; fi
+      echo
+    else
+      printf '%s %s:%s · %s · %s/%s útiles · p50/p95/p99 %s/%s/%s %s\n' \
+        "$layer" "$server" "$port" "$phase" "$noerror" "$total" "${p50/null/-}" "${p95/null/-}" "${p99/null/-}" "$units"
+    fi
     printf '  NODATA/bloqueo=%s NXDOMAIN=%s SERVFAIL=%s sin respuesta=%s otros=%s omitidas=%s marcadas vencidas por EDE=%s\n' \
       "$nodata" "$nxdomain" "$servfail" "$timeout" "$other" "$skipped" "$ede_stale"
     if (( ${#notes[@]} )); then
@@ -4254,7 +4563,7 @@ bench_dns() {
       (( ${#pairs[@]} <= 50 )) || { err "El corpus admite hasta 50 pares" >&2; return 2; }
     done < "$corpus"
   else
-    pairs=('example.com A' 'wikipedia.org A' 'cloudflare.com AAAA' 'iana.org A')
+    pairs=("${BENCH_PAIRS[@]}")
   fi
   (( ${#pairs[@]} )) || { err "El corpus no contiene consultas" >&2; return 2; }
   local -a global_warnings=("first_pass usa la caché existente; no es una medición en frío.")
@@ -4450,8 +4759,80 @@ pihole_perf_diagnostic() (
   bench_dns --samples 3 --microseconds
 )
 
+perf_diagnostic() {
+  local seconds="$1"
+  if [[ "$ENGINE" == pihole ]]; then pihole_perf_diagnostic "$seconds"; return $?; fi
+  [[ "$ENGINE" == adguard ]] && systemctl is-active --quiet "$AGH_SVC" &&
+    systemctl is-active --quiet unbound || { err "Revisa el motor y Unbound"; return 1; }
+  valid_port "$PIHOLE_PORT" && valid_port "$UNBOUND_PORT" && need dig || return 1
+  local paired_perf=1 deadline=$((SECONDS + seconds)) failed=0 round phase pair count=0
+  local -a filter=() resolver=()
+  info "AdGuard y Unbound · mismo corpus, orden alterno, caché existente"
+  info "Primera pasada y cinco repeticiones. Límite de inicio de consultas: $seconds s."
+  for phase in "primera pasada" "repeticiones"; do
+    filter=(); resolver=()
+    local rounds=1
+    [[ "$phase" == repeticiones ]] && rounds=5
+    for (( round=0; round<rounds; round++ )); do
+      for pair in "${BENCH_PAIRS[@]}"; do
+        if (( count % 2 == 0 )); then
+          filter+=("$(bench_observe 127.0.0.1 "$PIHOLE_PORT" "$pair" us "$deadline")")
+          resolver+=("$(bench_observe 127.0.0.1 "$UNBOUND_PORT" "$pair" us "$deadline")")
+        else
+          resolver+=("$(bench_observe 127.0.0.1 "$UNBOUND_PORT" "$pair" us "$deadline")")
+          filter+=("$(bench_observe 127.0.0.1 "$PIHOLE_PORT" "$pair" us "$deadline")")
+        fi
+        count=$((count + 1))
+      done
+    done
+    bench_report 0 AdGuard 127.0.0.1 "$PIHOLE_PORT" "$phase" us "${filter[@]}" || failed=1
+    bench_report 0 Unbound 127.0.0.1 "$UNBOUND_PORT" "$phase" us "${resolver[@]}" || failed=1
+  done
+  return "$failed"
+}
+
+# Genera el mismo perfil en copias privadas. No descarga root hints, recarga
+# servicios ni muestra el YAML, que puede contener credenciales y URLs privadas.
+agh_optimize_preview() (
+  local tmp cache rl optimize_filter=1 key current proposed prior target web
+  tmp=$(mktemp -d) || return 1
+  trap 'rm -rf -- "$tmp"' EXIT
+  target="$tmp/AdGuardHome.yaml"
+  agh_profile_limits
+  write_unbound_conf "$tmp/unbound.conf" preview &&
+    cp -p -- "$AGH_YAML" "$target" &&
+    AGH_YAML="$target" UNBOUND_CONF="$tmp/unbound.conf" agh_build_profile "$tmp" "$cache" "$rl" ||
+    { err "No se pudo comprobar el perfil en la copia temporal"; return 1; }
+  info "Vista previa · actual → propuesto. Para cambiar solo el puerto de Unbound, usa la opción 3."
+  web=$(agh_port http address) || return 1
+  printf '    DNS %s → %s · Web %s → %s · Unbound %s → %s\n' \
+    "$(agh_port dns port || echo '?')" "$PIHOLE_PORT" "$web" "$web" "$UNBOUND_PORT" "$UNBOUND_PORT"
+  prior="personalizado o sin verificar"
+  if agh_local_target "$UNBOUND_PORT"; then prior="127.0.0.1:$UNBOUND_PORT"; fi
+  printf '    Destino DNS  %s → 127.0.0.1:%s\n' "$prior" "$UNBOUND_PORT"
+  for key in cache_size cache_ttl_min cache_ttl_max cache_optimistic ratelimit; do
+    current=$(agh_get dns "$key") || return 1
+    proposed=$(AGH_YAML="$target" agh_get dns "$key") || return 1
+    [[ "$current" =~ ^([0-9]+|true|false)$ ]] || current="?"
+    [[ "$proposed" =~ ^([0-9]+|true|false)$ ]] || return 1
+    printf '    %-19s %s → %s\n' "$key" "$current" "$proposed"
+  done
+  for key in cache-min-ttl harden-referral-path num-threads msg-cache-size rrset-cache-size; do
+    current=$(awk -v key="$key:" '$1 == key {print $2; exit}' "$UNBOUND_CONF" 2>/dev/null)
+    proposed=$(awk -v key="$key:" '$1 == key {print $2; exit}' "$tmp/unbound.conf") || return 1
+    [[ "$current" =~ ^([0-9]+[kKmMgG]?|yes|no)$ ]] || current="?"
+    printf '    %-19s %s → %s\n' "$key" "$current" "$proposed"
+  done
+  if cmp -s "$AGH_YAML" "$target" && systemctl is-active --quiet unbound &&
+     sed -E '/^[[:space:]]*(#|$)/d' "$UNBOUND_CONF" > "$tmp/current" &&
+     sed -E '/^[[:space:]]*(#|$)/d' "$tmp/unbound.conf" | cmp -s - "$tmp/current"; then
+    return 2
+  fi
+  return 0
+)
+
 do_optimize() {
-  local ENAME result=0; ENAME=$(engine_name)
+  local ENAME result=0 preview=0; ENAME=$(engine_name)
   clear_screen; step "Reoptimizar Unbound + $ENAME"
   detect_os; detect_hw; detect_platform; detect_engine
   ENAME=$(engine_name)
@@ -4461,7 +4842,19 @@ do_optimize() {
       err "Revisa el motor activo antes de reoptimizar. Usa la opción 17 para cambiarlo."
       pause; return 1
     fi
-    info "AdGuard ${AGH_VER:-local} · DNS $PIHOLE_PORT · web $WEB_PORT · se conservan las interfaces."
+    agh_optimize_preview || preview=$?
+    if (( preview == 2 )); then
+      if sysctl_dns_current; then
+        ok "Sin cambios en el perfil. Se conservan los servicios en ejecución."
+        pause; return 0
+      fi
+      info "Sin cambios en el perfil DNS. Solo quedan los ajustes sysctl del sistema."
+      yes_no "¿Aplicar y verificar únicamente los ajustes sysctl?" || return 0
+      if apply_sysctl_dns; then ok "Ajustes sysctl comprobados"
+      else warn "Ajustes sysctl sin confirmar"; result=1; fi
+      pause; return "$result"
+    elif (( preview )); then pause; return 1; fi
+    info "AdGuard ${AGH_VER:-local} · se conservan las interfaces."
     info "Se activarán caché, protección y filtrado por listas. Se añade escucha local si falta."
     warn "Unbound sustituye los upstreams, bootstrap, fallback y PTR externos."
   fi
@@ -4473,8 +4866,12 @@ do_optimize() {
   engine_ready || { err "$ENAME no está listo"; pause; return 1; }
   dns_transaction "unbound $(engine_svc)" dns_optimize || result=$?
   if (( result == 0 )); then
-    apply_sysctl_dns
-    ok "Optimización aplicada"
+    if apply_sysctl_dns; then
+      ok "Optimización aplicada"
+    else
+      warn "DNS aplicado. Ajustes sysctl sin confirmar"
+      result=1
+    fi
   fi
   pause
   return "$result"
@@ -5712,11 +6109,11 @@ panel() {
     sec "$I_CFG" "$UBN" "MOTOR"
     menu_items "$(mi 17 "Cambiar a $EOTHER")" "$(mi 18 'Alta de AdGuard Home')"
     bsep
-    menu_items "$(mi 0 'Salir')"
+    menu_items "$(mi 19 'Medir rendimiento')" "$(mi 0 'Salir')"
     brow "${MUT}Selecciona una opción y pulsa Enter${NC}"
     bbot
     echo
-    local c; c=$(ask "$(engine_color)${ARROW}${NC} ${TXT}Opción${NC} ${UB}[0-18]${NC}")
+    local c; c=$(ask "$(engine_color)${ARROW}${NC} ${TXT}Opción${NC} ${UB}[0-19]${NC}")
     case "$c" in
       1)  show_status ;;
       2)  health_check ;;
@@ -5743,6 +6140,11 @@ panel() {
       16) do_install ;;
       17) switch_engine ;;
       18) install_adguard ;;
+      19) clear_screen
+          if [[ "$ENGINE" == adguard ]] || yes_no "¿Medir Pi-hole? Puede activar debug.performance temporalmente durante 5–10 minutos."; then
+            perf_diagnostic 300
+          fi
+          pause ;;
       0)  echo; ok "Hasta luego"; exit 0 ;;
       *)  ;;
     esac
@@ -5808,7 +6210,7 @@ case "$COMMAND" in
   health)   health_check ;;
   recover)  dns_recover "$2" ;;
   audit)    if (( diagnostic_json )); then security_audit --json; else security_audit; fi ;;
-  perf)     pihole_perf_diagnostic "$PERF_SECONDS" ;;
+  perf)     perf_diagnostic "$PERF_SECONDS" ;;
   optimize) do_optimize ;;
   security) show_exposure ;;
   firewall) install_firewall ;;

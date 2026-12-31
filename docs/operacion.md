@@ -17,7 +17,7 @@ bash nexo-dns.sh --version
 make check
 ```
 
-Esta revisión indica `nexo-dns 4.9.1`. Las sumas locales permiten detectar
+Esta revisión indica `nexo-dns 4.9.2`. Las sumas locales permiten detectar
 cambios posteriores, pero no autentican el origen. Conserva el SHA y las sumas
 con tu respaldo. Instala desde el mismo árbol que verificaste.
 
@@ -46,7 +46,23 @@ el túnel que muestra el menú. El alta **2** conserva el asistente web por
 SSH. Si ya existe un YAML sin administrador reconocible, revísalo antes de
 reintentar. El menú evita sustituirlo.
 
-**7** reoptimiza el motor seleccionado y Unbound. En AdGuard activa
+**3** cambia el puerto de Unbound. AdGuard debe tener un único destino local
+que coincida con el puerto anterior. Si hay un archivo de destinos, opciones
+por cliente, un respaldo o una lista ambigua, revisa el perfil antes de volver
+a intentarlo. La opción conserva las demás preferencias y comprueba el YAML
+en una copia. **4** cambia el puerto del filtro. Ambas operaciones verifican
+UDP y TCP en las direcciones privadas de la misma interfaz y subred, cuando
+están disponibles. Un fallo de la prueba provoca la reversión.
+
+**7** reoptimiza el motor seleccionado y Unbound. En AdGuard compara el perfil
+actual con una copia temporal antes de pedir confirmación. Se muestran puertos,
+destino local, TTL, caché, política de referencias y límite de consultas. Un
+`?` indica un dato no reconocido. Cancelar conserva los archivos y servicios.
+Si el perfil coincide, puede quedar una comprobación independiente de
+`/etc/sysctl.d/99-nexo-dns.conf`. Un error de esos ajustes devuelve un código
+distinto de cero e indica que el DNS ya se aplicó.
+
+Al aceptar el nuevo perfil, en AdGuard activa
 protección, filtrado y caché, ajusta límites según la RAM y el entorno,
 y usa Unbound local como único upstream. Sustituye bootstrap, fallback,
 archivo de upstreams y PTR externos. Revisa estos cambios antes de aceptar.
@@ -57,8 +73,24 @@ alias de la misma interfaz y subred. Comprueba UDP y TCP desde el servidor,
 lo que no demuestra acceso desde otros equipos ni aislamiento desde Internet.
 Ante fallo, revisa el resultado de la reversión y la ruta de copia mostrada.
 
-En **8**, el paquete original sigue en **1**, la recarga en **2** y la
-elección individual en **3**. Las cinco opciones adicionales utilizan el
+En **8**, el paquete original sigue en **1** y la elección individual en **3**.
+Con AdGuard, **2** pide confirmación para reiniciar el servicio y comprobar la
+resolución. Para actualizar listas usa **4**. El menú consulta el estado antes
+y después de solicitar la actualización normal de las listas de bloqueo
+(`force=false`). Cero actualizaciones indica que AdGuard no informó cambios.
+Una petición sin respuesta no garantiza que la operación se haya cancelado.
+Consulta **5** antes de reintentar. Esta opción muestra el estado de las listas
+y las estadísticas agregadas de la ventana configurada en AdGuard.
+
+Las opciones **4** y **5** necesitan una terminal y la API HTTP de AdGuard en
+127.0.0.1, en su puerto web efectivo. Se comprueba que el proceso de la conexión
+pertenezca al servicio y se piden las credenciales solo para esa acción. El
+panel puede leer un resumen numérico de hasta una hora en
+`/run/nexo-dns-adguard-lists.json`. La contraseña no se guarda. Si la API local
+está deshabilitada, mantén las restricciones de acceso y usa la interfaz que
+ya tengas autorizada. El menú no reinicia AdGuard como alternativa automática.
+
+Las cinco entradas adicionales del catálogo utilizan el
 [formato Adblock de HaGeZi](https://github.com/hagezi/dns-blocklists) en
 ambos motores. Prueba una lista cada vez y comprueba el registro de consultas.
 
@@ -79,9 +111,9 @@ del commit revisado. Usa una carpeta de extracción que todavía no exista.
 (
   set -eu
   sha=SHA_COMPLETO_REVISADO
-  python3 tools/package.py "$sha" --extract prueba-491
-  python3 tools/package.py "$sha" --verify dist/DNS-NEXUS-4.9.1.zip
-  cd prueba-491/DNS-NEXUS-4.9.1
+  python3 tools/package.py "$sha" --extract prueba-492
+  python3 tools/package.py "$sha" --verify dist/DNS-NEXUS-4.9.2.zip
+  cd prueba-492/DNS-NEXUS-4.9.2
   make check
 )
 ```
@@ -259,13 +291,21 @@ servidor. El aviso no comprueba el temporizador ni confirma reglas.
 
 ## Rendimiento
 
-### Diagnosticar el rendimiento de Pi-hole
+### Diagnosticar el rendimiento del motor activo
 
 ```bash
 sudo bash nexo-dns.sh perf
 ```
 
-`perf` captura una ventana completa de cinco minutos de Pi-hole. Puede tardar
+En AdGuard, `perf` y la opción **19** miden cuatro pares de nombre y tipo
+en ambas capas. Alternan el primer destino de cada par, separan la primera
+pasada de cinco repeticiones y muestran el número de respuestas útiles, el
+máximo y los errores. Con 20 tiempos válidos se informa el p95. No se
+vacían las cachés. `--seconds` limita el inicio de nuevas consultas entre 10
+y 900 segundos. Si una capa no aporta ninguna muestra útil en una fase, el
+comando termina con error.
+
+Con Pi-hole, `perf` captura una ventana completa de cinco minutos. Puede tardar
 entre cinco y diez minutos: si las métricas estaban apagadas, descarta primero
 el corte parcial que FTL puede emitir al activarlas. Conserva el valor anterior
 y lo restaura al salir, también ante un error o una interrupción. Después
@@ -274,8 +314,7 @@ medición separada del filtro y de Unbound.
 
 No reinicia servicios, no vacía la caché y no cambia listas, firewall, puertos
 ni ajustes de Unbound. Si el registro rota, está incompleto o no tiene métricas
-válidas, informa que la evidencia es insuficiente y no recomienda cambios. El
-comando solo aplica cuando Pi-hole es el motor activo.
+válidas, informa que la evidencia es insuficiente y no recomienda cambios.
 
 ### Medir latencia DNS
 
@@ -314,8 +353,11 @@ La opción **9** instala un temporizador que consulta a Unbound hasta 100 pares
 de dominio y tipo del historial de tu motor activo. Empieza unos minutos
 después de arrancar y vuelve a ejecutarse cada media hora con un pequeño
 retardo aleatorio. Separa respuestas utilizables, negativas y fallidas. AdGuard
-requiere `python3` para leer el historial. Ejecuta de nuevo la opción **9** al
-actualizar un precalentador de 4.4.
+requiere `python3` para leer el historial. El precalentador reconoce los prefijos
+de servicio de HTTPS y SVCB y descarta nombres inválidos o locales. Las consultas
+filtradas por AdGuard se excluyen al obtener el historial. Para que una instalación
+anterior reciba la corrección, vuelve a ejecutar **9**. El temporizador usa una
+copia independiente del menú.
 
 ### Estado de la zona raíz local
 
