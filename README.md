@@ -21,7 +21,7 @@ Puedes gestionar el servidor desde la terminal y consultar su estado en un
 
 ## Instalación
 
-Esta revisión indica **4.9.1**. Comprueba el commit y las
+Esta revisión indica **4.9.2**. Comprueba el commit y las
 [entregas publicadas](https://github.com/Dark-admin/DNS-NEXUS/releases)
 antes de instalar o actualizar.
 
@@ -90,18 +90,29 @@ y la [verificación de los instaladores](docs/integridad-instaladores.md).
 | Revisar la exposición de los servicios | `sudo menu security` |
 | Probar y confirmar reglas con [retorno automático](docs/operacion.md#prueba-con-retorno-automático) | `sudo menu firewall` |
 | Medir la latencia del filtro y de Unbound | `menu bench --json` |
+| Diagnosticar el rendimiento del motor activo | Opción 19 o `sudo menu perf` |
+| Previsualizar la reoptimización de AdGuard y Unbound | Opción 7 |
+| Actualizar listas de AdGuard sin reiniciar | Opción 8 → 4 |
+| Consultar listas y estadísticas de AdGuard | Opción 8 → 5 |
 | Instalar Tailscale | Opción 11 |
 | Restaurar una copia de configuración | Opción 15 |
 | Revisar y recuperar una transacción DNS interrumpida | `sudo menu recover ID` |
 | Cambiar de filtro | Opción 17 |
 
-### Diagnosticar el rendimiento de Pi-hole
+### Diagnosticar el rendimiento del motor activo
+
+La opción **19** y `sudo menu perf` eligen el diagnóstico del motor activo.
+Con AdGuard, se alternan las consultas al filtro y a Unbound sin modificar
+los servicios. La portada separa las pruebas locales por UDP y TCP del
+acceso desde otro equipo. Los cambios pendientes se muestran por separado.
 
 Con Pi-hole activo, `sudo menu perf` mide la caché y los tiempos de bloqueo.
 Reserva entre 5 y 10 minutos. [Consulta cómo interpretar los resultados](docs/operacion.md#rendimiento).
 
 ### Actualizar desde un commit revisado
 
+Si ya instalaste el gestor 4.9.0 o 4.9.1, revisa primero
+[cómo actualizar el gestor](docs/actualizacion.md#actualizar-el-gestor-de-490-o-491).
 Si ya usas el menú y el panel local como servicio de systemd, consulta la
 [actualización protegida](docs/actualizacion.md). Permite volver a la versión
 anterior si falla el panel, se corta SSH antes de confirmar o se interrumpe el

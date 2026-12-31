@@ -24,7 +24,7 @@ class DashboardSecurityTests(unittest.TestCase):
                 mock.patch.object(dashboard, "service_active") as service_active, \
                 mock.patch.object(dashboard, "dig_test") as dig_test, \
                 mock.patch.object(dashboard, "count_gravity", return_value="80") as gravity, \
-                mock.patch.object(dashboard, "clients_24h", return_value="4") as clients, \
+                mock.patch.object(dashboard, "agh_query_metrics", return_value=("4", "6", "1")) as clients, \
                 mock.patch.object(dashboard, "list_adlists", return_value=[]) as adlists, \
                 mock.patch.object(dashboard, "verify", return_value={}) as verify:
             data = dashboard.collect()
@@ -32,8 +32,10 @@ class DashboardSecurityTests(unittest.TestCase):
         service_active.assert_not_called()
         dig_test.assert_not_called()
         gravity.assert_called_once_with("adguard")
-        clients.assert_called_once_with("adguard")
-        adlists.assert_called_once_with("adguard")
+        clients.assert_called_once()
+        self.assertEqual(data["clients"], "4")
+        self.assertEqual((data["queries"], data["blocked"]), ("6", "1"))
+        adlists.assert_called_once_with("adguard", summary={})
         verify.assert_called_once_with("adguard", "5354", "5336")
         self.assertEqual(data["engine"], "adguard")
         self.assertTrue(data["pihole"])
@@ -356,7 +358,7 @@ whitelist_filters:
             ]), encoding="utf-8")
             with mock.patch.object(dashboard, "AGH_LOG", str(path)), \
                     mock.patch.object(dashboard, "engine", return_value="adguard"):
-                self.assertEqual(dashboard.clients_24h(), "2")
+                self.assertEqual(dashboard.clients_24h(), "2+")
 
     def test_adguard_client_count_marks_truncated_window_as_lower_bound(self):
         timestamp = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()

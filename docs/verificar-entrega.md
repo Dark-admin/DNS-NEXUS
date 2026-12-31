@@ -1,4 +1,4 @@
-# Verificación de DNS-NEXUS 4.9.1
+# Verificación de DNS-NEXUS 4.9.2
 
 Este procedimiento prepara una futura entrega. El ZIP de pruebas del PR 2 y
 las firmas locales del ensayo no acreditan una publicación oficial.
@@ -13,7 +13,7 @@ del workflow. No tomes el SHA del manifiesto que aún vas a validar.
 Descarga en una carpeta nueva llamada `delivery` únicamente estos archivos de
 la futura entrega oficial. Evita los archivos de código generados por GitHub.
 
-- `DNS-NEXUS-4.9.1.zip`
+- `DNS-NEXUS-4.9.2.zip`
 - `SHA256SUMS`
 - `manifest.json`
 - `manifest.sigstore.json`
@@ -29,14 +29,14 @@ contenido en el ZIP sin verificar. Sustituye el valor de SHA por el aprobado.
   cd revision
   git checkout --detach "$SHA"
   test "$(git rev-parse HEAD)" = "$SHA"
-  test "$(git rev-parse 'refs/tags/v4.9.1^{commit}')" = "$SHA"
+  test "$(git rev-parse 'refs/tags/v4.9.2^{commit}')" = "$SHA"
   python3 -m tools.release verify "$SHA" ../delivery
 )
 ```
 
 El verificador exige que Cosign valide el manifiesto con el emisor
 `https://token.actions.githubusercontent.com`, el SHA indicado y la identidad
-`https://github.com/Dark-admin/DNS-NEXUS/.github/workflows/release.yml@refs/tags/v4.9.1`.
+`https://github.com/Dark-admin/DNS-NEXUS/.github/workflows/release.yml@refs/tags/v4.9.2`.
 Después reconstruye los metadatos desde Git. Contrasta el ZIP, SHA256SUMS y
 cada archivo con la revisión aprobada. SHA256SUMS enumera el ZIP. El manifiesto
 firmado cubre también las sumas y los archivos internos. Ante un error detén
@@ -75,7 +75,7 @@ sudo no interactivo para consultar el menú. Usa las fases en este orden.
 
 1. `before` con el respaldo listo y la versión 4.7 activa.
 2. `updated` después de instalar el menú y los recursos del ZIP verificado.
-3. `rebooted` tras reiniciar el invitado con 4.9.1.
+3. `rebooted` tras reiniciar el invitado con 4.9.2.
 4. `restored` después de comprobar y restaurar prior.tar.
 5. `restored-boot` tras reiniciar de nuevo con 4.7.
 
@@ -116,7 +116,7 @@ que el trabajo de validación y la revisión autorizada sean de confianza.
 1. Revisa el SHA final, vuelve a probar la reversión y registra su evidencia.
    Una fusión cambia el SHA. Comprueba que la CI de push a main pasó para el
    mismo SHA. Registra el ID numérico de esa ejecución.
-2. Antes de habilitar el flujo, protege la etiqueta v4.9.1 contra cambios y
+2. Antes de habilitar el flujo, protege la etiqueta v4.9.2 contra cambios y
    borrado. Configura revisores obligatorios y restricciones de etiqueta en
    los entornos `release-sign` y `release-draft`. La comprobación de
    `github.ref_protected` no demuestra por sí sola qué reglas se aplican.

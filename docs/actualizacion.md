@@ -38,6 +38,32 @@ El panel requiere la unidad y espera su finalización. No se modifica la unidad
 del filtro. El instalador rechaza destinos con contenido diferente. El propio
 gestor y sus unidades quedan fuera de la transacción y de la copia exportada.
 
+## Actualizar el gestor de 4.9.0 o 4.9.1
+
+Si el gestor ya está instalado, comprueba que no haya una operación pendiente
+y usa el árbol de 4.9.2 previamente verificado bajo `/root`. Las versiones 4.9.0
+y 4.9.1 publicaron el mismo gestor. Este paso reconoce su SHA-256, rechaza un
+archivo personalizado y conserva una copia en
+`/var/backups/nexo-deploy/guard-<sha256>.py`. Es independiente de `apply`.
+El comando se puede repetir con el mismo gestor instalado.
+
+```bash
+sudo /usr/local/sbin/nexo-upgrade status
+sudo /usr/bin/python3 -I /root/nexo-candidato/tools/upgrade.py update-guard
+sudo /usr/local/sbin/nexo-upgrade status
+```
+
+Si falla la comprobación del nuevo ejecutable, el comando intenta restaurar
+la copia y comprobar sus atributos. Mantén las unidades existentes. En caso
+de error revisa el estado y la copia antes de iniciar otra operación.
+
+El gestor exige el panel de solo lectura con los indicadores `DNS operativo`
+y `6 de 6 correctas`. Comprueba también el estado JSON del menú, los servicios
+del filtro y Unbound activos, dos puertos DNS distintos y válidos y dos
+respuestas IPv4 públicas utilizables. Si el menú informa de operaciones pendientes
+de DNS o cortafuegos, pide resolverlas. Una confirmación fallida deja armada
+la reversión. Estas consultas locales no prueban el acceso de otros equipos.
+
 ## Actualización y aceptación
 
 Comprueba antes que el panel, DNS y acceso administrativo estén sanos. Cierra

@@ -17,6 +17,7 @@ Uso:
     sudo python3 dashboard.py [--port 8080] [--host 0.0.0.0] [--auth usuario:password]
 """
 import http.server
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import re
 import os
@@ -48,6 +49,8 @@ AGH_DIR = "/opt/AdGuardHome"
 AGH_YAML = AGH_DIR + "/AdGuardHome.yaml"
 AGH_LOG = AGH_DIR + "/data/querylog.json"
 AGH_TAIL_BYTES = 4 * 1024 * 1024
+AGH_REPORT = "/run/nexo-dns-adguard-lists.json"
+PRIVATE_LAN = tuple(ipaddress.ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
 
 def conf_value(key):
@@ -362,31 +365,108 @@ def verify_dnssec(uport):
                                 "+dnssec", "+cdflag")
     return True if unchecked else None
 
-def count_gravity(active_engine=None):
-    """Dominios bloqueados. Pi-hole los tiene en gravity; AdGuard hay que
-    contarlos en los ficheros de filtros que se descarga."""
+# El servidor directo vive entre peticiones. El recolector aislado termina tras
+# cada muestra y solo comparte este índice privado, nunca el JSON de la web.
+_FILTER_INDEX = {}
+
+
+def filter_signature(info):
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Se esperaba una lista regular")
+    # En Windows ctime puede ser creación en stat y cambio en fstat.
+    change = info.st_ctime_ns if os.name == "posix" else 0
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, change]
+
+
+def count_filter_file(path, signature):
+    def opener(name, flags):
+        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+    with open(path, encoding="utf-8", errors="replace", opener=opener) as source:
+        if filter_signature(os.fstat(source.fileno())) != signature:
+            raise ValueError("Lista reemplazada")
+        count = 0
+        for line in source:
+            rule = line.strip()
+            if rule and rule[0] not in "!#":
+                count += 1
+        if filter_signature(os.fstat(source.fileno())) != signature:
+            raise ValueError("Lista modificada")
+    return count
+
+
+def read_filter_index(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(source.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 524288):
+                return {}
+            raw = json.loads(source.read(524289))
+            return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def save_filter_index(path, index):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as dest:
+            os.fchmod(dest.fileno(), 0o600)
+            json.dump(index, dest, separators=(",", ":"))
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def count_gravity(active_engine=None, *, cache_file=None, recount=False):
+    """Cuenta entradas de listas en disco, no dominios únicos ni reglas activas."""
     if (active_engine or engine()) == "adguard":
-        total = 0
         try:
-            d = os.path.join(AGH_DIR, "data", "filters")
-            for name in os.listdir(d):
-                if not name.endswith(".txt"):
-                    continue
-                with open(os.path.join(d, name), encoding="utf-8",
-                          errors="replace") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line and line[0] not in "!#":
-                            total += 1
-        except OSError:
+            if cache_file and not trusted_snapshot_directory(cache_file):
+                cache_file = None
+            old = read_filter_index(cache_file) if cache_file else _FILTER_INDEX
+            directory = os.path.join(AGH_DIR, "data", "filters")
+            index = {}
+            with os.scandir(directory) as entries:
+                for item in entries:
+                    if not item.name.endswith(".txt"):
+                        continue
+                    sig = filter_signature(os.stat(item.path, follow_symlinks=False))
+                    prev = old.get(item.name)
+                    if (not recount and isinstance(prev, list) and len(prev) == 6 and prev[:-1] == sig
+                            and all(type(n) is int for n in prev) and 0 <= prev[-1] <= sig[2]):
+                        count = prev[-1]
+                    else:
+                        count = count_filter_file(item.path, sig)
+                    index[item.name] = sig + [count]
+            # Una lista añadida, eliminada o sustituida a mitad de lectura invalida la muestra.
+            with os.scandir(directory) as entries:
+                after = {e.name: filter_signature(os.stat(e.path, follow_symlinks=False))
+                         for e in entries if e.name.endswith(".txt")}
+            if after != {name: row[:-1] for name, row in index.items()}:
+                raise ValueError("Cambió el conjunto de filtros")
+        except (OSError, ValueError):
+            _FILTER_INDEX.clear()
             return "?"
-        return str(total)
+        if cache_file:
+            if index != old or recount:
+                try:
+                    save_filter_index(cache_file, index)
+                except OSError:
+                    pass  # La siguiente muestra volverá a contar.
+        else:
+            _FILTER_INDEX.clear()
+            _FILTER_INDEX.update(index)
+        return str(sum(row[-1] for row in index.values()))
     return run(SUDO + [
         "pihole-FTL", "sqlite3", "/etc/pihole/gravity.db",
         "SELECT COUNT(*) FROM gravity;",
     ]).strip() or "?"
 
-def list_adlists(active_engine=None):
+def list_adlists(active_engine=None, *, summary=None):
     if (active_engine or engine()) == "adguard":
         filters = []
         entry = None
@@ -410,11 +490,15 @@ def list_adlists(active_engine=None):
                         value = value.strip()
                         if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
                             value = value[1:-1]
-                        entry[key] = value
+                        entry[key] = value.split(" #", 1)[0].strip() if key == "enabled" else value
         except (OSError, UnicodeError):
             return None
-        return ["{}|{}".format(row.get("name") or row["url"], row["url"])
-                for row in filters if row.get("url")]
+        rows = [row for row in filters if row.get("url")]
+        if summary is not None:
+            active = sum(row.get("enabled") == "true" for row in rows)
+            disabled = sum(row.get("enabled") == "false" for row in rows)
+            summary.update(active=active, disabled=disabled, unknown=len(rows) - active - disabled)
+        return ["{}|{}".format(row.get("name") or row["url"], row["url"]) for row in rows]
     try:
         sql = ("SELECT 'NEXO_LISTS' UNION ALL SELECT "
                "COALESCE(NULLIF(comment,''), address, '?') || '|' || COALESCE(address, '?') FROM adlist;")
@@ -492,15 +576,23 @@ def agh_query_metrics(now):
     ips = set()
     queries = blocked = 0
     blocked_known = True
-    found, incomplete = False, False
+    found = incomplete = missing_client = False
+    seen = set()
     for path in (AGH_LOG, AGH_LOG + ".1"):
         try:
             with open(path, "rb") as source:
+                info = os.fstat(source.fileno())
+                identity = (info.st_dev, info.st_ino)
+                if identity in seen:  # Rotación entre las dos aperturas.
+                    incomplete = True
+                    continue
+                seen.add(identity)
                 end = source.seek(0, os.SEEK_END)
                 offset = max(0, end - AGH_TAIL_BYTES)
                 source.seek(max(0, offset - 1))
                 boundary = source.read(1) if offset else b"\n"
                 tail = source.read(end - offset)
+                incomplete |= len(tail) != end - offset
         except FileNotFoundError:
             continue
         except OSError:
@@ -511,17 +603,19 @@ def agh_query_metrics(now):
             _, _, tail = tail.partition(b"\n")
         covers_cutoff = False
         for line in tail.splitlines():
+            if not line.strip():
+                continue
             try:
                 item = json.loads(line)
                 stamp = item["T"]
                 if not isinstance(stamp, str):
-                    continue
+                    raise ValueError("Marca temporal no válida")
                 # AdGuard escribe RFC 3339 con hasta 9 decimales. Python 3.8
                 # requiere una fracción de 3 o 6 dígitos y no reconoce Z.
                 stamp = re.sub(r"\.(\d+)", lambda m: "." + m[1].ljust(6, "0")[:6], stamp)
                 when = datetime.fromisoformat(stamp[:-1] + "+00:00" if stamp.endswith("Z") else stamp)
                 if when.tzinfo is None:
-                    continue
+                    raise ValueError("Falta la zona horaria")
                 if when < cutoff:
                     covers_cutoff = True
                 elif when <= now:
@@ -532,15 +626,18 @@ def agh_query_metrics(now):
                     blocked_known &= type(filtered) is bool
                     blocked += filtered is True
                     ip = item.get("IP")
-                    if isinstance(ip, str):
-                        ips.add(ipaddress.ip_address(ip))
+                    try:
+                        ips.add(ipaddress.ip_address(ip if isinstance(ip, str) else ""))
+                    except ValueError:
+                        missing_client = True
             except (KeyError, TypeError, ValueError, RecursionError):
-                continue
+                incomplete = True
         incomplete |= bool(offset) and not covers_cutoff
-    if not found:
+    if not found or (incomplete and not queries):
         return "?", "?", "?"
     suffix = "+" if incomplete else ""
-    return f"{len(ips)}{suffix}", f"{queries}{suffix}", f"{blocked}{suffix}" if blocked_known else "?"
+    clients = "?" if missing_client and not ips else f"{len(ips)}{'+' if incomplete or missing_client else ''}"
+    return clients, f"{queries}{suffix}", f"{blocked}{suffix}" if blocked_known else "?"
 
 
 def agh_client_count():
@@ -604,7 +701,59 @@ def restart():
             os.close(lock_fd)
 
 # --- Recoleccion de datos ---
-def collect(for_snapshot=False):
+def list_health(counts):
+    """La API se consulta desde el menú. Aquí solo se admite su resumen reciente."""
+    try:
+        fd = os.open(AGH_REPORT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(source.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 2048):
+                return counts
+            row = json.loads(source.read(2049))
+        if isinstance(row, dict) and type(row.get("failed")) is int and 0 <= time.time() - row["failed"] <= 3600:
+            return dict(counts, failed=row["failed"])
+        keys = ("active", "disabled", "checked", "latest", "stale", "interval", "unknown")
+        if (not all(type(row[k]) is int and 0 <= row[k] <= 9999999999 for k in keys)
+                or not 0 <= time.time() - row["checked"] <= 3600
+                or row["latest"] > row["checked"] or row["unknown"] + row["stale"] > row["active"]
+                or (counts and any(row[k] != counts[k] for k in ("active", "disabled")))):
+            return counts
+        return dict(counts, active=row["active"], disabled=row["disabled"], checked=row["checked"],
+                    latest=row["latest"], stale=row["stale"], interval=row["interval"], undated=row["unknown"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return counts
+
+
+def local_addresses(addresses):
+    result = []
+    if isinstance(addresses, list):
+        for value in addresses[:8]:
+            try:
+                addr = ipaddress.IPv4Address(value if isinstance(value, str) else "")
+            except ValueError:
+                continue
+            if any(addr in net for net in PRIVATE_LAN) and str(addr) not in result:
+                result.append(str(addr))
+    return result
+
+
+def transport_checks(addresses, port, *, probe_lan):
+    """El menú enumera las direcciones propias. Esto no certifica el camino desde otro equipo."""
+    servers = ["127.0.0.1"] + local_addresses(addresses)
+
+    def check(args):
+        addr, transport = args
+        if addr != "127.0.0.1" and not probe_lan:
+            return None
+        return bool(dns_reply("example.com", addr, port, transport, "+ignore")[2])
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        values = list(pool.map(check, ((ip, protocol) for ip in servers for protocol in ("+notcp", "+tcp"))))
+    return [values[n:n + 2] for n in range(0, len(values), 2)]
+
+
+def collect(for_snapshot=False, *, cache_file=None, recount=False, probe_lan=False):
     status = read_nexo_status()
     if status is not None:
         active_engine = status["engine"]
@@ -621,6 +770,7 @@ def collect(for_snapshot=False):
         unbound_active = service_active("unbound")
         dns_filter = dig_test("127.0.0.1", pport)
         dns_unbound = dig_test("127.0.0.1", uport)
+    counts = {}
     data = {
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "engine": active_engine,
@@ -632,17 +782,25 @@ def collect(for_snapshot=False):
         "unbound": unbound_active,
         "dns_pihole": dns_filter,
         "dns_unbound": dns_unbound,
-        "gravity": count_gravity(active_engine),
-        "adlists": list_adlists(active_engine),
+        "gravity": (count_gravity(active_engine, cache_file=cache_file, recount=recount)
+                    if for_snapshot else count_gravity(active_engine)),
+        "adlists": list_adlists(active_engine, summary=counts),
         "verify": verify(active_engine, pport, uport),
     }
-    if for_snapshot and active_engine == "adguard":
+    if status and "lan_addresses" in status:
+        addresses = local_addresses(status["lan_addresses"])
+        data["lan_addresses"] = addresses
+        data["transports"] = transport_checks(addresses, pport, probe_lan=not for_snapshot or probe_lan)
+        data["pending"] = status.get("pending")
+    if active_engine == "adguard":
+        data["list_health"] = list_health(counts)
         data["clients"], data["queries"], data["blocked"] = agh_query_metrics(datetime.now(timezone.utc))
     else:
         data["clients"] = clients_24h(active_engine)
-    if for_snapshot:
+    if for_snapshot or "transports" in data:
         data["filter_latency_ms"] = dns_latency(pport)
         data["unbound_latency_ms"] = dns_latency(uport)
+    if for_snapshot:
         loaded = run(["systemctl", "show", "tailscaled.service", "-p", "LoadState", "--value"])
         if loaded == "loaded":
             data["tailscaled"] = run(["systemctl", "show", "tailscaled.service", "-p", "ActiveState", "--value"])
@@ -735,6 +893,18 @@ def panel_data(data):
         f"Puerto {clean['unbound_port']} (Unbound)", "Unbound solo en localhost",
         "Upstream = Unbound", "DNSSEC rechaza firmas rotas", "Root hints",
     )
+    matrix = data.get("transports")
+    if (isinstance(matrix, list) and len(matrix) <= 9
+            and all(isinstance(row, list) and len(row) == 2
+                    and all(v is None or type(v) is bool for v in row) for row in matrix)):
+        clean["transports"] = matrix
+    pending = data.get("pending")
+    if isinstance(pending, dict):
+        clean["pending"] = {key: pending[key] for key in ("dns", "firewall") if type(pending.get(key)) is bool}
+    health = data.get("list_health")
+    if active_engine == "adguard" and isinstance(health, dict):
+        keys = ("active", "disabled", "unknown", "checked", "latest", "stale", "interval", "undated", "failed")
+        clean["list_health"] = {k: health[k] for k in keys if type(health.get(k)) is int and 0 <= health[k] <= 9999999999}
     checks = data["verify"]
     clean["verify"] = {key: checks.get(key) if type(checks.get(key)) is bool else None for key in labels}
     return clean
@@ -850,7 +1020,7 @@ section{padding:22px 24px}
 .filter{--accent:var(--filter)}
 .resolver{--accent:var(--blue)}
 .eyebrow{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:1.6px;color:var(--accent)}
-.mark{height:46px;width:36px;object-fit:contain}
+.service .pair{min-height:46px}.mark{height:46px;width:36px;object-fit:contain}
 .wordmark{display:block;width:146px;max-width:100%;height:46px;object-fit:contain;object-position:left}
 .stats{border-top:1px solid var(--edge);margin-top:18px;padding-top:14px;display:grid;grid-template-columns:1fr 1.65fr;gap:12px}
 .stats.has-latency{grid-template-columns:repeat(3,minmax(0,1fr))}
@@ -878,6 +1048,14 @@ strong{display:block;font-size:17px;font-weight:600;font-variant-numeric:tabular
 .audit{margin-bottom:18px}.audit .row,.title{flex-wrap:wrap}
 .audit p{margin-top:8px}.audit ul{padding-left:20px;margin:8px 0}
 footer{flex-wrap:wrap;font-size:13px}
+.alerts{padding:12px 16px;margin-bottom:18px;background:#33291a;border:1px solid #72542e;border-radius:12px}
+.alerts strong{color:var(--warn);font-size:15px}.alerts p{color:var(--text);margin-top:4px}
+.probes{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}
+.probes th,.probes td{padding:9px 0;border-bottom:1px solid var(--edge);text-align:left}
+.probes th{color:var(--muted);font-weight:500}.probes th:first-child{width:46%}
+.probes td{font-weight:600}.probes + p,.health p,.audit .recent{margin-top:12px;font-size:13px}
+.health .stats{margin:0 0 12px;padding:0 0 12px;border-top:0;border-bottom:1px solid var(--edge);grid-template-columns:repeat(3,1fr)}
+.health strong{font-size:23px}.health small{font-size:13px}
 details{margin:16px 0}summary{cursor:pointer;color:var(--warn)}details p{margin:12px 0}
 @media(max-width:760px){
 main{padding:18px 14px}.grid{grid-template-columns:1fr;gap:12px}
@@ -888,7 +1066,14 @@ section{padding:17px}.metrics div{padding:0 12px}.metrics strong{font-size:20px}
 .metrics.has-queries div:nth-child(4){border-left:0}
 .controls{gap:8px}.pair{gap:8px}.state{font-size:13px}
 }
-@media(max-width:390px){.metrics{display:block;padding:6px 16px}.metrics div{display:flex;align-items:center;justify-content:space-between;padding:5px 0}.metrics div+div{border:0}.service .row{flex-wrap:wrap}}
+@media(max-width:390px){
+.metrics.has-queries{grid-template-columns:1fr}.metrics.has-queries div{flex-wrap:wrap;gap:5px}
+.service .eyebrow{font-size:10px;letter-spacing:1px}.service .row{gap:5px}.service h3{font-size:19px}
+.metrics.has-queries small:first-child{max-width:65%}
+.probes{font-size:12px}.probes th:first-child{width:42%}.probes td{padding-left:4px}
+.probes td[colspan]{text-align:right}.health .stats{gap:8px}.health small{font-size:12px}
+.stats.has-latency{grid-template-columns:1fr 1fr}.item{flex-wrap:wrap}
+.metrics{display:block;padding:6px 16px}.metrics div{display:flex;align-items:center;justify-content:space-between;padding:5px 0}.metrics div+div{border:0}.service .row{flex-wrap:wrap}}
 """
 
 REFRESH = 15
@@ -968,7 +1153,51 @@ def trend_chart(history, column):
             + "".join(bars) + f'</svg><div class="trend-label"><span>{label}</span><span>{peak}</span></div>')
 
 
-def render_html(data, age=0, refresh=None, audit=None, audit_age=None):
+def render_transports(data):
+    def cell(value):
+        if value is None:
+            return '<td class="warn">Sin verificar</td>'
+        return '<td class="ok">Responde</td>' if value else '<td class="bad">Falló</td>'
+
+    matrix = data.get("transports") or [[None, None]]
+    addresses = [] if data.get("isolated") else local_addresses(data.get("lan_addresses"))
+    rows = []
+    for index, (udp, tcp) in enumerate(matrix):
+        label = "Local" if not index else f"LAN {index}"
+        if 0 < index <= len(addresses):
+            label += " · " + addresses[index - 1]
+        rows.append(f'<tr><th scope="row">{esc(label)}</th>{cell(udp)}{cell(tcp)}</tr>')
+    if len(matrix) == 1:
+        rows.append('<tr><th scope="row">LAN</th><td colspan="2" class="warn">Sin verificar</td></tr>')
+    return f"""<section><div class="row title"><h2>Acceso al filtro</h2><small>Puerto {esc(data.get("filter_port","—"))}</small></div>
+    <table class="probes" aria-label="Resolución por dirección y protocolo">
+    <thead><tr><th>Dirección</th><th>UDP</th><th>TCP</th></tr></thead><tbody>{''.join(rows)}
+    <tr><th scope="row">Cliente externo</th><td colspan="2" class="warn">Sin verificar</td></tr>
+    </tbody></table><p>Pruebas desde el servidor. El acceso desde otro equipo requiere una prueba independiente.</p></section>"""
+
+
+def render_list_health(data):
+    info = data.get("list_health") or {}
+    title = '<section class="health"><div class="title"><h2>Salud de listas</h2></div>'
+    counts = "".join(f'<div><small>{label}</small><strong>{metric(info.get(key))}</strong></div>'
+                     for key, label in (("active", "Activas"), ("disabled", "Desactivadas"), ("unknown", "Sin estado")))
+    text = '<p>API sin verificar. Consulta la opción 8 → 5 del menú para comprobar fechas y estadísticas.</p>'
+    checked = info.get("checked")
+    if info.get("failed") and 0 <= time.time() - info["failed"] <= 3600:
+        text = '<p class="warn">Falló la consulta de listas. Revisa la API en la opción 8 → 5 del menú.</p>'
+    elif checked and 0 <= time.time() - checked <= 3600:
+        def date(ts):
+            return datetime.fromtimestamp(ts).strftime("%d/%m/%Y %H:%M") if ts else "Sin verificar"
+        interval = info.get("interval")
+        delayed = (f'Fuera del intervalo de {interval} h · {metric(info.get("stale"))}' if interval
+                   else "Actualización automática desactivada")
+        text = (f'<p>{delayed} · Sin fecha · {metric(info.get("undated"))}</p>'
+                f'<p>Actualización más reciente · {date(info.get("latest"))}</p>'
+                f'<p>API consultada · {date(checked)} · Hora del servidor</p>')
+    return title + f'<div class="stats">{counts}</div>{text}</section>'
+
+
+def render_html(data, age=0, refresh=None, audit=None, audit_age=None, recent=None):
     refresh = REFRESH if refresh is None else refresh
     isolated = data.get("isolated", False)
     adguard = data.get("engine") == "adguard"
@@ -978,6 +1207,13 @@ def render_html(data, age=0, refresh=None, audit=None, audit_age=None):
     complete = bool(checks) and passed == len(checks)
     running = data["pihole"] and data["unbound"]
     resolved = bool(data.get("dns_pihole") and data.get("dns_unbound"))
+    pending = data.get("pending") or {}
+    warnings = [label for key, label in (("dns", "Cambio DNS pendiente"), ("firewall", "Cortafuegos pendiente"))
+                if pending.get(key) is True]
+    if any(False in row for row in data.get("transports", [])):
+        warnings.append("Falló una prueba de acceso al filtro")
+    alerts = ('<div class="alerts" role="status"><strong>' + " · ".join(warnings) +
+              '</strong><p>Revisa el detalle en el menú antes de confirmar cambios.</p></div>') if warnings else ""
     if not running:
         summary, tone = "Servicio inactivo", "bad"
     elif not resolved:
@@ -986,6 +1222,8 @@ def render_html(data, age=0, refresh=None, audit=None, audit_age=None):
         summary, tone = "Revisar configuración", "bad"
     elif not complete:
         summary, tone = "Verificación parcial", "warn"
+    elif warnings:
+        summary, tone = "Revisión pendiente", "warn"
     else:
         summary, tone = "DNS operativo", "ok"
 
@@ -996,12 +1234,13 @@ def render_html(data, age=0, refresh=None, audit=None, audit_age=None):
         css = "ok" if active else "bad"
         reply = ("Confirmada" if isolated else esc(answer)) if answer else '<span class="warn">Sin confirmar</span>'
         latency = data.get("filter_latency_ms" if key == "pihole" else "unbound_latency_ms")
+        show_latency = isolated or "filter_latency_ms" in data
         latency_card = (f'<div><small>Latencia DNS</small><strong>{latency if latency is not None else "Sin datos"}'
-                        f'{" ms" if latency is not None else ""}</strong></div>') if isolated else ""
-        chart = trend_chart(data.get("history", []), int(key == "unbound")) if isolated else ""
+                        f'{" ms" if latency is not None else ""}</strong></div>') if show_latency else ""
+        chart = trend_chart(data.get("history", []), int(key == "unbound")) if show_latency else ""
         return f"""<section class="service {role}">
         <div class="row"><div>{logo}</div><span class="state {css}">{state}</span></div>
-        <div class="stats{' has-latency' if isolated else ''}"><div><small>Puerto DNS</small><strong>{esc(port)}</strong></div>
+        <div class="stats{' has-latency' if show_latency else ''}"><div><small>Puerto DNS</small><strong>{esc(port)}</strong></div>
         <div><small>Respuesta IPv4</small><strong>{reply}</strong></div>{latency_card}</div>{chart}</section>"""
 
     name = "AdGuard Home" if adguard else "Pi-hole"
@@ -1053,11 +1292,11 @@ def render_html(data, age=0, refresh=None, audit=None, audit_age=None):
     source = "Menú JSON" if data.get("from_menu") else "Lectura local"
     source = "Recolector local" if isolated else f"{source} · Caché de {BoundedHTTPServer.snapshot_ttl} s"
     query_metrics = ""
-    if isolated and adguard:
+    if adguard and "queries" in data and "blocked" in data:
         percent = filter_percent(data["queries"], data["blocked"])
         ratio = f'<small class="ratio">{percent}</small>' if percent else ""
-        query_metrics = (f'<div><small>Consultas registradas en 24 h</small><strong>{metric(data["queries"])}</strong></div>'
-                         f'<div><small>Consultas filtradas en 24 h</small><strong>{metric(data["blocked"])}</strong>{ratio}</div>')
+        query_metrics = (f'<div><small>Consultas en 24 h</small><strong>{metric(data["queries"])}</strong></div>'
+                         f'<div><small>Filtradas en 24 h</small><strong>{metric(data["blocked"])}</strong>{ratio}</div>')
     list_section = "" if isolated else ('<section><div class="row title"><h2>Listas de bloqueo</h2></div>'
         f'<div class="list">{"".join(lists) or "<p>Sin listas visibles</p>"}</div></section>')
     if isolated:
@@ -1066,6 +1305,21 @@ def render_html(data, age=0, refresh=None, audit=None, audit_age=None):
                         f'<div class="item"><span>Servicio de Tailscale</span><strong>{daemon}</strong></div>'
                         f'<div class="item"><span>Copias DNS marcadas</span><strong>{metric(data.get("backups"))}</strong></div>'
                         '<p>Comprueba los permisos de la red y la restauración de las copias por separado.</p></section>')
+    access = render_transports(data)
+    if adguard:
+        access = f'<div class="grid">{access}{render_list_health(data)}</div>'
+    else:
+        access = f'<div class="audit">{access}</div>'
+    recency = ""
+    if audit_age is None:
+        text = "Última auditoría sin verificar"
+        if recent is not None:
+            seconds, errors, notices = recent
+            moment = datetime.fromtimestamp(time.time() - seconds).strftime("%d/%m/%Y %H:%M")
+            text = f"Última auditoría · {moment} · hace {seconds} s · Fallos {errors} · Avisos {notices}"
+        recency = f'<p class="recent">{text}</p>'
+    if any(str(data.get(key, "")).endswith("+") for key in ("queries", "blocked", "clients")):
+        hint += '<p class="hint">El signo + indica un recuento mínimo. La muestra está incompleta.</p>'
     return f"""<!doctype html><html lang="es"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Estado DNS · Nexo DNS</title><link rel="icon" href="/logo.svg">{refresh_tag}
@@ -1075,11 +1329,11 @@ def render_html(data, age=0, refresh=None, audit=None, audit_age=None):
     <div class="row intro"><div><h1>Estado del DNS</h1>
     <p>Instantánea · {esc(data['timestamp'])} · hace {int(age)} s</p></div>
     <span class="state {tone}">{summary}</span></div>
-    <div class="grid">{cards}</div>
+    {alerts}<div class="grid">{cards}</div>
     <div class="metrics{' has-queries' if query_metrics else ''}"><div><small>{metric_name}</small><strong>{metric(data['gravity'])}</strong></div>
     <div><small>Clientes en 24 h</small><strong>{metric(data['clients'])}</strong></div>
     <div><small>Listas configuradas</small><strong>{count}</strong></div>{query_metrics}</div>{hint}
-    <section class="audit">{render_audit(audit, audit_age)}</section>
+    {access}<section class="audit">{render_audit(audit, audit_age)}{recency}</section>
     <div class="grid"><section><div class="row title"><h2>Verificaciones DNS</h2>
     <small>{passed} de {len(checks)} correctas</small></div>{''.join(rows) or '<p>Sin datos</p>'}</section>
     {list_section}</div>
@@ -1220,12 +1474,30 @@ class BoundedHTTPServer(http.server.ThreadingHTTPServer):
                     data, age = read_panel_snapshot(self.snapshot_file)
                 else:
                     data, age = collect(), 0
+                    if "filter_latency_ms" in data and "unbound_latency_ms" in data:
+                        previous = self._snapshot[2] if self._snapshot and now - self._snapshot[0] <= STATUS_MAX_AGE else None
+                        data = dict(data, history=latency_history(data, previous))
                 self._snapshot = now - age, time.monotonic(), data
             started, _, data = self._snapshot
             age = int(time.monotonic() - started)
             if self.snapshot_file and age > STATUS_MAX_AGE:
                 return None, 0
             return data, age
+
+    def recent_audit(self, active_engine):
+        # La portada solo lee el resultado anterior. Nunca inicia una auditoría ni espera por ella.
+        if self.snapshot_file:
+            states, age = read_panel_snapshot(self.audit_file, max_age=AUDIT_MAX_AGE, active_engine=active_engine)
+        else:
+            previous = self._audit
+            if not previous or previous[0] != active_engine:
+                return None
+            _, started, states = previous
+            age = int(time.monotonic() - started)
+        if not states or not 0 <= age <= AUDIT_MAX_AGE:
+            return None
+        values = list(states.values())
+        return age, values.count("fail"), values.count("warn")
 
     def get_audit(self, active_engine):
         if self.snapshot_file:
@@ -1367,7 +1639,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             audit, audit_age = self.server.get_audit(data["engine"])
             html = render_html(data, age + int(time.monotonic() - started), 0, audit, audit_age)
         else:
-            html = render_html(data, age, 0 if self.path == "/?pausa=1" else REFRESH)
+            recent = None
+            if AUTH_USER is not None or is_loopback_host(self.server.server_address[0]):
+                recent = self.server.recent_audit(data["engine"])
+            else:
+                data = dict(data, lan_addresses=[])
+            html = render_html(data, age, 0 if self.path == "/?pausa=1" else REFRESH, recent=recent)
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
@@ -1429,6 +1706,8 @@ def main():
     modes.add_argument("--snapshot-file", help="Sirve una instantánea local como usuario sin privilegios")
     modes.add_argument("--collect-snapshot", help="Publica una instantánea DNS como root y termina")
     modes.add_argument("--collect-audit", help="Publica una auditoría local como root y termina")
+    ap.add_argument("--probe-lan", action="store_true", help="Consultar las IP propias autorizadas al recolector")
+    ap.add_argument("--recount", action="store_true", help="Recontar todas las listas con --collect-snapshot")
     ap.add_argument("--audit-file", help="Instantánea de auditoría para el modo aislado")
     ap.add_argument("--host", default="127.0.0.1", help="Host (default: 127.0.0.1)")
     ap.add_argument("--port", type=int, default=8080, help="Puerto (default: 8080)")
@@ -1444,6 +1723,8 @@ def main():
     ap.add_argument("--refresh", type=int, choices=(15, 30, 60, 120), default=15,
                     help="Intervalo de actualización del panel en segundos")
     args = ap.parse_args()
+    if (args.recount or args.probe_lan) and not args.collect_snapshot:
+        ap.error("--recount y --probe-lan requieren --collect-snapshot")
     output = args.collect_snapshot or args.collect_audit
     if output:
         output = os.path.abspath(output)
@@ -1461,7 +1742,9 @@ def main():
                     ap.exit(1, "Auditoría sin verificar\n")
                 publish_panel_snapshot(output, {"engine": active_engine, "states": states}, audit=True)
             else:
-                publish_panel_snapshot(output, collect(for_snapshot=True))
+                data = collect(for_snapshot=True, cache_file=output + ".filters-v1",
+                               recount=args.recount, probe_lan=args.probe_lan)
+                publish_panel_snapshot(output, data)
         except (OSError, ValueError):
             ap.exit(1, "No se pudo publicar la instantánea\n")
         return
